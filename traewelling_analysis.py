@@ -260,7 +260,7 @@ def refresh_oauth_token(conn: sqlite3.Connection | None, username: str, force: b
             }
             headers = {
                 'Accept': 'application/json',
-                'User-Agent': 'TraewellingAnalysis_v10 tee_beutel'
+                'User-Agent': 'TraewellingAnalysis_v11 tee_beutel'
             }
 
             try:
@@ -346,7 +346,7 @@ def traewelling_api_get(url: str, api_token: str, conn: sqlite3.Connection | Non
     headers = {
         'accept': 'application/json',
         'Authorization': f'Bearer {api_token}',
-        'User-Agent': 'TraewellingAnalysis_v10 tee_beutel'
+        'User-Agent': 'TraewellingAnalysis_v11 tee_beutel'
     }
     resp = requests.get(url, headers=headers, timeout=timeout)
     if resp.status_code == 401:
@@ -388,7 +388,7 @@ def reload_single_status(conn: sqlite3.Connection, api_token: str, status_id: in
     user_id = data.get('user', {}).get('id')
     trip_id = data.get('checkin', {}).get('trip')
 
-    # 3. Zwischenhalte laden
+    # 3. Zwischenhalte laden & speichern
     inter_stations = {}
     if trip_id:
         inter_resp, api_token = traewelling_api_get(f"https://traewelling.de/api/v1/stopovers/{trip_id}", api_token, conn=conn)
@@ -398,16 +398,31 @@ def reload_single_status(conn: sqlite3.Connection, api_token: str, status_id: in
                 inter_stations = inter_data
             elif isinstance(inter_data, list) and inter_data:
                 inter_stations = {str(trip_id): inter_data}
+            if inter_stations:
+                save_trip_stopovers(conn, inter_stations)
 
     # 4. Polyline löschen (wichtig: nur gelöscht, nicht neu geladen)
     cursor.execute("DELETE FROM polylines WHERE statusId = ?", (status_id,))
     conn.commit()
 
-    # 5. Haltestellen prüfen/laden
+    # 5. Haltestellen prüfen/laden (primär aus eingebetteten Station-Objekten)
     train_data = data.get('checkin', {})
     origin = train_data.get('origin', {})
     destination = train_data.get('destination', {})
     origin_id, destination_id = origin.get('id'), destination.get('id')
+
+    embedded_station_objs = []
+    for side_obj in (origin, destination):
+        st_sub = side_obj.get('station')
+        if isinstance(st_sub, dict):
+            st_copy = dict(st_sub)
+            if not st_copy.get('id') and side_obj.get('id'):
+                st_copy['id'] = side_obj.get('id')
+            if not st_copy.get('name') and side_obj.get('name'):
+                st_copy['name'] = side_obj.get('name')
+            embedded_station_objs.append(st_copy)
+    if embedded_station_objs:
+        upsert_stops_from_station_objects(conn, embedded_station_objs)
 
     origin_timezone, origin_name, origin_lat, origin_lon = get_or_fetch_stop_info(conn, api_token, origin_id,
                                                                                   origin.get('name'))
@@ -556,25 +571,37 @@ def reload_single_status(conn: sqlite3.Connection, api_token: str, status_id: in
     else:
         tags = None
 
-    try:
-        inter_stations_list = inter_stations.get(str(trip_id), [])
-        inter_stations_ids = [d['id'] for d in inter_stations_list]
-        origin_index = inter_stations_ids.index(origin_id)
-        destination_index = inter_stations_ids.index(destination_id, origin_index + 1)
-        inter_stops_number = destination_index - origin_index - 1
-        inter_stops = json.dumps([(f'{d["name"]} ({d.get("rilIdentifier")})' if d.get("rilIdentifier") else d["name"])
-                                  for d in inter_stations_list[origin_index + 1:destination_index]], ensure_ascii=False)
-    except Exception:
-        inter_stops_number = None
-        inter_stops = None
+    origin_stopover_id = origin.get('stopoverId')
+    destination_stopover_id = destination.get('stopoverId')
+    origin_platform_planned = origin.get('departurePlatformPlanned') or origin.get('arrivalPlatformPlanned')
+    origin_platform_real = origin.get('departurePlatformReal') or origin.get('platform') or origin.get('arrivalPlatformReal')
+    destination_platform_planned = destination.get('arrivalPlatformPlanned') or destination.get('departurePlatformPlanned')
+    destination_platform_real = destination.get('arrivalPlatformReal') or destination.get('platform') or destination.get('departurePlatformReal')
+    origin_cancelled = 1 if origin.get('cancelled') else 0
+    destination_cancelled = 1 if destination.get('cancelled') else 0
+
+    stopovers_norm = []
+    if trip_id is not None:
+        raw_trip_stops = inter_stations.get(str(trip_id)) or inter_stations.get(trip_id)
+        if raw_trip_stops:
+            stopovers_norm = _normalize_api_stopovers(raw_trip_stops)
+        else:
+            stopovers_norm = _load_trip_stopovers_normalized(cursor, int(trip_id))
+
+    origin_stop_index, destination_stop_index, inter_stops, inter_stops_number = _resolve_stop_indices_and_inter_stops(
+        stopovers_norm, origin, destination
+    )
 
     # In Datenbank speichern
     cursor.execute(
         '''REPLACE INTO journeys(statusId, userId, username, body, bodyMentions, business, visibility, likes,
                                  isLikable, tripId, hafasId, lineName, operatorName, operatorId, distance,
                                  distanceStraightLine, distanceToPrevJourney, routeColor, routeTextColor, category,
-                                 points, journeyNumber, clientId, clientName, originId, destinationId, lineNumber,
-                                 moderationNotes, lockVisibility, hideBody, createdAt, departurePlanned,
+                                 points, journeyNumber, clientId, clientName, originId, destinationId,
+                                 originStopoverId, destinationStopoverId, originStopIndex, destinationStopIndex,
+                                 originPlatformPlanned, originPlatformReal, destinationPlatformPlanned, destinationPlatformReal,
+                                 originCancelled, destinationCancelled,
+                                 lineNumber, moderationNotes, lockVisibility, hideBody, createdAt, departurePlanned,
                                  departureFromRealtime, departureManual, departureFinal, arrivalPlanned,
                                  arrivalFromRealtime, arrivalManual, arrivalFinal, realtimeAvailability,
                                  realtimeFromDataprovider, departureDelay, arrivalDelay, durationPlanned,
@@ -582,11 +609,16 @@ def reload_single_status(conn: sqlite3.Connection, api_token: str, status_id: in
                                  travelClass, ticket, passengerRights, role, seat, socialStatus, trainUtilization,
                                  wagon, tags, event, interStops, interStopsNumber)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                   ?, ?, ?, ?, ?, ?, ?, ?)''',
         (status_id, user_id, username, body, body_mentions, business, visibility, likes, is_likeable, trip_id,
          hafas_id, line_name, operator_name, operator_id, journey_distance, dist_straight_line, dist_to_prev,
          route_color, route_text_color, train_type, journey_points, journey_number, client_id, client_name,
-         origin_id, destination_id, line_number, moderation_notes, lock_visibility, hide_body, created_at,
+         origin_id, destination_id,
+         origin_stopover_id, destination_stopover_id, origin_stop_index, destination_stop_index,
+         origin_platform_planned, origin_platform_real, destination_platform_planned, destination_platform_real,
+         origin_cancelled, destination_cancelled,
+         line_number, moderation_notes, lock_visibility, hide_body, created_at,
          departure_planned, departure_from_realtime, departure_manual, departure_final, arrival_planned,
          arrival_from_realtime, arrival_manual, arrival_final, realtime_availability, realtime_from_dataprovider,
          departure_delay, arrival_delay, duration_planned, duration_real, time_delta, locomotive_class,
@@ -860,7 +892,6 @@ def init_db() -> sqlite3.Connection:
     cursor.execute('''CREATE TABLE IF NOT EXISTS stops (
                       id INTEGER PRIMARY KEY,
                       stopName TEXT,
-                      rilIdentifier TEXT,
                       latitude TEXT,
                       longitude TEXT,
                       timezone TEXT,
@@ -911,6 +942,16 @@ def init_db() -> sqlite3.Connection:
                       realtimeFromDataprovider BOOLEAN,
                       originId INTEGER,
                       destinationId INTEGER,
+                      originStopoverId INTEGER,
+                      destinationStopoverId INTEGER,
+                      originStopIndex INTEGER,
+                      destinationStopIndex INTEGER,
+                      originPlatformPlanned TEXT,
+                      originPlatformReal TEXT,
+                      destinationPlatformPlanned TEXT,
+                      destinationPlatformReal TEXT,
+                      originCancelled BOOLEAN,
+                      destinationCancelled BOOLEAN,
                       interStopsNumber INTEGER,
                       interStops TEXT,
                       operatorId INTEGER,
@@ -938,6 +979,52 @@ def init_db() -> sqlite3.Connection:
                       FOREIGN KEY(userId) REFERENCES users(id),
                       FOREIGN KEY(destinationId) REFERENCES stops(id),
                       FOREIGN KEY(originId) REFERENCES stops(id))''')
+
+    for col_def in (
+        "originStopoverId INTEGER",
+        "destinationStopoverId INTEGER",
+        "originStopIndex INTEGER",
+        "destinationStopIndex INTEGER",
+        "originPlatformPlanned TEXT",
+        "originPlatformReal TEXT",
+        "destinationPlatformPlanned TEXT",
+        "destinationPlatformReal TEXT",
+        "originCancelled BOOLEAN",
+        "destinationCancelled BOOLEAN",
+    ):
+        try:
+            cursor.execute(f"ALTER TABLE journeys ADD COLUMN {col_def}")
+        except sqlite3.OperationalError:
+            pass
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS trip_stopovers (
+                      tripId INTEGER NOT NULL,
+                      stopIndex INTEGER NOT NULL,
+                      stopoverId INTEGER,
+                      stationId INTEGER NOT NULL,
+                      arrivalPlanned TEXT,
+                      arrivalReal TEXT,
+                      arrivalDelay INTEGER,
+                      departurePlanned TEXT,
+                      departureReal TEXT,
+                      departureDelay INTEGER,
+                      arrivalPlatformPlanned TEXT,
+                      arrivalPlatformReal TEXT,
+                      departurePlatformPlanned TEXT,
+                      departurePlatformReal TEXT,
+                      platform TEXT,
+                      cancelled BOOLEAN DEFAULT 0,
+                      PRIMARY KEY (tripId, stopIndex)
+                      )''')
+    cursor.execute('''CREATE INDEX IF NOT EXISTS idx_trip_stopovers_stationId ON trip_stopovers(stationId)''')
+    cursor.execute('''CREATE INDEX IF NOT EXISTS idx_trip_stopovers_stopoverId ON trip_stopovers(stopoverId)''')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS synced_trips (
+                      tripId INTEGER PRIMARY KEY,
+                      status TEXT NOT NULL,
+                      stopCount INTEGER DEFAULT 0,
+                      syncedAt TEXT NOT NULL
+                      )''')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS polylines (statusId INTEGER PRIMARY KEY, geometry TEXT)''')
     cursor.execute('''CREATE INDEX IF NOT EXISTS idx_journeys_username ON journeys(username)''')
@@ -1526,6 +1613,358 @@ def fetch_information_from_user(conn: sqlite3.Connection, api_token, username: s
     return username
 
 
+def _build_stop_geo_metadata_batch(coords: list[tuple[float, float]]) -> list[tuple]:
+    global tf
+    if not coords:
+        return []
+    if tf is None:
+        tf = TimezoneFinder()
+    sprich_deutsch = babel.Locale('de')
+    geo_results_list = rgeo.search(coords, mode=1)
+    results = []
+    for (lat, lon), geo_results in zip(coords, geo_results_list):
+        try:
+            timezone = tf.timezone_at(lat=lat, lng=lon) or 'Europe/Berlin'
+        except Exception:
+            timezone = 'Europe/Berlin'
+
+        country_code = geo_results.get('cc') or ''
+        country_object = pycountry.countries.get(alpha_2=country_code) if country_code else None
+        if country_object:
+            country_flag = country_object.flag if hasattr(country_object, 'flag') else ""
+            country_name = f'{sprich_deutsch.territories.get(country_object.alpha_2, country_object.name)} {country_flag}'
+            admin1 = f'{geo_results.get("admin1")} {country_flag}'
+            admin2 = f'{geo_results.get("admin2")} {country_flag}'
+            city = geo_results.get('name')
+            official_name = f'{getattr(country_object, "official_name", country_name)} {country_flag}'
+        else:
+            country_name = country_code or 'Unbekannt'
+            admin1 = geo_results.get('admin1') or ''
+            admin2 = geo_results.get('admin2') or ''
+            city = geo_results.get('name')
+            official_name = country_name
+
+        results.append((timezone, country_name, admin1, admin2, city, official_name, country_code))
+    return results
+
+
+def upsert_stops_from_station_objects(conn: sqlite3.Connection, station_dicts: list[dict]) -> int:
+    if not station_dicts:
+        return 0
+
+    unique_stations = {}
+    for st in station_dicts:
+        if not isinstance(st, dict):
+            continue
+        s_id = st.get('id')
+        lat = st.get('latitude')
+        lon = st.get('longitude')
+        if s_id is None or lat is None or lon is None:
+            continue
+        if str(lat).strip().lower() in ('', 'none') or str(lon).strip().lower() in ('', 'none'):
+            continue
+        try:
+            lat_f = float(lat)
+            lon_f = float(lon)
+            s_id_int = int(s_id)
+        except (ValueError, TypeError):
+            continue
+        stop_name = str(st.get('name') or s_id_int).strip()
+        unique_stations[s_id_int] = {
+            'id': s_id_int,
+            'name': stop_name,
+            'latitude': lat,
+            'longitude': lon,
+            'lat_f': lat_f,
+            'lon_f': lon_f,
+        }
+
+    if not unique_stations:
+        return 0
+
+    cursor = conn.cursor()
+    station_ids = list(unique_stations.keys())
+    existing_with_coords = set()
+    for i in range(0, len(station_ids), 900):
+        chunk = station_ids[i:i + 900]
+        placeholders = ','.join(['?'] * len(chunk))
+        cursor.execute(
+            f"""SELECT id FROM stops
+                WHERE id IN ({placeholders})
+                  AND latitude IS NOT NULL AND longitude IS NOT NULL
+                  AND TRIM(CAST(latitude AS TEXT)) NOT IN ('', 'None', 'none')
+                  AND TRIM(CAST(longitude AS TEXT)) NOT IN ('', 'None', 'none')""",
+            chunk
+        )
+        existing_with_coords.update(r[0] for r in cursor.fetchall())
+
+    to_upsert = [st for sid, st in unique_stations.items() if sid not in existing_with_coords]
+    if not to_upsert:
+        return 0
+
+    coords = [(st['lat_f'], st['lon_f']) for st in to_upsert]
+    geo_meta_list = _build_stop_geo_metadata_batch(coords)
+
+    rows_to_upsert = []
+    for st, (tz, country_name, admin1, admin2, city, official_name, country_code) in zip(to_upsert, geo_meta_list):
+        rows_to_upsert.append((
+            st['id'], st['name'], st['latitude'], st['longitude'], tz,
+            country_name, admin1, admin2, city, official_name, country_code
+        ))
+
+    cursor.executemany(
+        '''INSERT INTO stops(id, stopName, latitude, longitude, timezone, countryName,
+                             admin1State, admin2Dist, city, officialName, countryCode)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+               stopName = excluded.stopName,
+               latitude = excluded.latitude,
+               longitude = excluded.longitude,
+               timezone = excluded.timezone,
+               countryName = excluded.countryName,
+               admin1State = excluded.admin1State,
+               admin2Dist = excluded.admin2Dist,
+               city = excluded.city,
+               officialName = excluded.officialName,
+               countryCode = excluded.countryCode''',
+        rows_to_upsert
+    )
+    conn.commit()
+    return len(rows_to_upsert)
+
+
+def _calc_delay_minutes(planned_str: str | None, real_str: str | None) -> int | None:
+    if not planned_str or not real_str:
+        return None
+    try:
+        p_dt = datetime.fromisoformat(planned_str.replace('Z', '+00:00'))
+        r_dt = datetime.fromisoformat(real_str.replace('Z', '+00:00'))
+        return int((r_dt - p_dt).total_seconds() / 60)
+    except Exception:
+        return None
+
+
+def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict) -> None:
+    if not stopovers_by_trip_id:
+        return
+
+    cursor = conn.cursor()
+    now_iso = datetime.now().isoformat()
+    station_dicts = []
+    synced_rows = []
+
+    for raw_trip_id, raw_stops in stopovers_by_trip_id.items():
+        if raw_trip_id is None or str(raw_trip_id).strip().lower() in ('', 'none'):
+            continue
+        try:
+            trip_id = int(raw_trip_id)
+        except (ValueError, TypeError):
+            continue
+
+        stop_list = raw_stops if isinstance(raw_stops, list) else []
+        cursor.execute("DELETE FROM trip_stopovers WHERE tripId = ?", (trip_id,))
+
+        stopover_rows = []
+        for stop_idx, st in enumerate(stop_list):
+            if not isinstance(st, dict):
+                continue
+            st_station = st.get('station') if isinstance(st.get('station'), dict) else None
+            station_id = (st_station.get('id') if st_station else None) or st.get('id')
+            if station_id is None:
+                continue
+
+            if st_station:
+                st_copy = dict(st_station)
+                if not st_copy.get('id'):
+                    st_copy['id'] = station_id
+                if not st_copy.get('name') and st.get('name'):
+                    st_copy['name'] = st.get('name')
+                station_dicts.append(st_copy)
+            elif st.get('latitude') is not None and st.get('longitude') is not None:
+                station_dicts.append({
+                    'id': station_id,
+                    'name': st.get('name'),
+                    'latitude': st.get('latitude'),
+                    'longitude': st.get('longitude'),
+                })
+
+            arr_planned = st.get('arrivalPlanned')
+            arr_real = st.get('arrivalReal')
+            dep_planned = st.get('departurePlanned')
+            dep_real = st.get('departureReal')
+
+            stopover_rows.append((
+                trip_id,
+                stop_idx,
+                st.get('stopoverId'),
+                station_id,
+                arr_planned,
+                arr_real,
+                _calc_delay_minutes(arr_planned, arr_real),
+                dep_planned,
+                dep_real,
+                _calc_delay_minutes(dep_planned, dep_real),
+                st.get('arrivalPlatformPlanned'),
+                st.get('arrivalPlatformReal'),
+                st.get('departurePlatformPlanned'),
+                st.get('departurePlatformReal'),
+                st.get('platform'),
+                1 if st.get('cancelled') else 0
+            ))
+
+        if stopover_rows:
+            cursor.executemany(
+                '''INSERT INTO trip_stopovers(
+                       tripId, stopIndex, stopoverId, stationId,
+                       arrivalPlanned, arrivalReal, arrivalDelay,
+                       departurePlanned, departureReal, departureDelay,
+                       arrivalPlatformPlanned, arrivalPlatformReal,
+                       departurePlatformPlanned, departurePlatformReal,
+                       platform, cancelled
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                stopover_rows
+            )
+
+        status_str = 'ok' if stopover_rows else 'empty'
+        synced_rows.append((trip_id, status_str, len(stopover_rows), now_iso))
+
+    if synced_rows:
+        cursor.executemany(
+            '''INSERT INTO synced_trips(tripId, status, stopCount, syncedAt)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(tripId) DO UPDATE SET
+                   status = excluded.status,
+                   stopCount = excluded.stopCount,
+                   syncedAt = excluded.syncedAt''',
+            synced_rows
+        )
+
+    conn.commit()
+    if station_dicts:
+        upsert_stops_from_station_objects(conn, station_dicts)
+
+
+def _normalize_api_stopovers(raw_stops: list[dict]) -> list[dict]:
+    norm = []
+    for idx, st in enumerate(raw_stops or []):
+        if not isinstance(st, dict):
+            continue
+        st_sub = st.get('station') if isinstance(st.get('station'), dict) else {}
+        station_id = st_sub.get('id') or st.get('id')
+        stop_name = st_sub.get('name') or st.get('name') or (str(station_id) if station_id is not None else '')
+        norm.append({
+            'stopIndex': idx,
+            'stopoverId': st.get('stopoverId'),
+            'stationId': station_id,
+            'stopName': stop_name,
+            'departurePlanned': st.get('departurePlanned'),
+            'arrivalPlanned': st.get('arrivalPlanned'),
+        })
+    return norm
+
+
+def _load_trip_stopovers_normalized(cursor: sqlite3.Cursor, trip_id: int) -> list[dict]:
+    cursor.execute(
+        '''SELECT ts.stopIndex, ts.stopoverId, ts.stationId,
+                  COALESCE(s.stopName, CAST(ts.stationId AS TEXT)) AS stopName,
+                  ts.departurePlanned, ts.arrivalPlanned
+           FROM trip_stopovers ts
+           LEFT JOIN stops s ON ts.stationId = s.id
+           WHERE ts.tripId = ?
+           ORDER BY ts.stopIndex ASC''',
+        (trip_id,)
+    )
+    return [
+        {
+            'stopIndex': row[0],
+            'stopoverId': row[1],
+            'stationId': row[2],
+            'stopName': row[3],
+            'departurePlanned': row[4],
+            'arrivalPlanned': row[5],
+        }
+        for row in cursor.fetchall()
+    ]
+
+
+def _resolve_stop_indices_and_inter_stops(stopovers_norm: list[dict], origin: dict, destination: dict) -> tuple[int | None, int | None, str | None, int | None]:
+    if not stopovers_norm:
+        return None, None, None, None
+
+    origin_id = origin.get('id')
+    dest_id = destination.get('id')
+    origin_stopover_id = origin.get('stopoverId')
+    dest_stopover_id = destination.get('stopoverId')
+    origin_dep_planned = origin.get('departurePlanned')
+    origin_arr_planned = origin.get('arrivalPlanned')
+    dest_arr_planned = destination.get('arrivalPlanned')
+    dest_dep_planned = destination.get('departurePlanned')
+
+    origin_pos = None
+    if origin_stopover_id is not None:
+        for pos, s in enumerate(stopovers_norm):
+            if s.get('stopoverId') == origin_stopover_id:
+                origin_pos = pos
+                break
+    if origin_pos is None and origin_id is not None:
+        if origin_dep_planned or origin_arr_planned:
+            for pos, s in enumerate(stopovers_norm):
+                if s.get('stationId') == origin_id and (
+                    (origin_dep_planned and s.get('departurePlanned') == origin_dep_planned)
+                    or (origin_arr_planned and s.get('arrivalPlanned') == origin_arr_planned)
+                ):
+                    origin_pos = pos
+                    break
+        if origin_pos is None:
+            for pos, s in enumerate(stopovers_norm):
+                if s.get('stationId') == origin_id:
+                    origin_pos = pos
+                    break
+
+    start_search = (origin_pos + 1) if origin_pos is not None else 0
+    dest_pos = None
+    if dest_stopover_id is not None:
+        for pos in range(start_search, len(stopovers_norm)):
+            if stopovers_norm[pos].get('stopoverId') == dest_stopover_id:
+                dest_pos = pos
+                break
+        if dest_pos is None and origin_pos is not None:
+            for pos, s in enumerate(stopovers_norm):
+                if s.get('stopoverId') == dest_stopover_id:
+                    dest_pos = pos
+                    break
+    if dest_pos is None and dest_id is not None:
+        if dest_arr_planned or dest_dep_planned:
+            for pos in range(start_search, len(stopovers_norm)):
+                s = stopovers_norm[pos]
+                if s.get('stationId') == dest_id and (
+                    (dest_arr_planned and s.get('arrivalPlanned') == dest_arr_planned)
+                    or (dest_dep_planned and s.get('departurePlanned') == dest_dep_planned)
+                ):
+                    dest_pos = pos
+                    break
+        if dest_pos is None:
+            for pos in range(start_search, len(stopovers_norm)):
+                if stopovers_norm[pos].get('stationId') == dest_id:
+                    dest_pos = pos
+                    break
+
+    origin_stop_index = stopovers_norm[origin_pos]['stopIndex'] if origin_pos is not None else None
+    dest_stop_index = stopovers_norm[dest_pos]['stopIndex'] if dest_pos is not None else None
+
+    if origin_pos is not None and dest_pos is not None and dest_pos > origin_pos:
+        inter_stops_number = dest_pos - origin_pos - 1
+        inter_stops = json.dumps(
+            [s['stopName'] for s in stopovers_norm[origin_pos + 1:dest_pos]],
+            ensure_ascii=False
+        )
+    else:
+        inter_stops_number = None
+        inter_stops = None
+
+    return origin_stop_index, dest_stop_index, inter_stops, inter_stops_number
+
+
 def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, stop_name: str = None,
                            on_download=None, rate_limit_callback=None) -> tuple:
     if stop_id is None or str(stop_id).strip().lower() in ('', 'none'):
@@ -1535,10 +1974,16 @@ def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, st
     cursor.execute('SELECT timezone, stopName, latitude, longitude FROM stops WHERE id=?', (stop_id,))
     row = cursor.fetchone()
 
-    if row is None:
-        global tf
+    has_coords = bool(
+        row is not None
+        and row[2] is not None and row[3] is not None
+        and str(row[2]).strip().lower() not in ('', 'none')
+        and str(row[3]).strip().lower() not in ('', 'none')
+    )
+
+    if row is None or not has_coords:
         if not stop_name:
-            stop_name = str(stop_id)
+            stop_name = (row[1] if row and row[1] else str(stop_id))
         timezone = 'Europe/Berlin'
         latitude, longitude = None, None
         repeat_bool = True
@@ -1554,36 +1999,28 @@ def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, st
                 set_remaining(station_response.headers.get('x-ratelimit-remaining'))
                 station_json = station_response.json().get('data', {})
                 stop_name = station_json['name']
-                station_ril = station_json.get('rilIdentifier')
-
-                stop_name = (f'{stop_name} ({station_ril})' if station_ril else (
-                    stop_name if stop_name != 'Braunschweig Hbf ZOB' else 'Braunschweig Hbf (HBS)'))
                 latitude = station_json['latitude']
                 longitude = station_json['longitude']
 
-                try:
-                    if tf is None:
-                        tf = TimezoneFinder()
-                    timezone = tf.timezone_at(lat=latitude, lng=longitude) or 'Europe/Berlin'
-                except Exception:
-                    timezone = 'Europe/Berlin'
-
-                sprich_deutsch = babel.Locale('de')
-                geo_results = rgeo.search([(latitude, longitude)])[0]
-                country_code = geo_results['cc']
-                country_object = pycountry.countries.get(alpha_2=country_code)
-
-                country_flag = country_object.flag if hasattr(country_object, 'flag') else ""
-                country_name = f'{sprich_deutsch.territories.get(country_object.alpha_2, country_object.name)} {country_flag}'
-                admin1 = f'{geo_results.get("admin1")} {country_flag}'
-                admin2 = f'{geo_results.get("admin2")} {country_flag}'
-                city = geo_results.get('name')
-                official_name = f'{getattr(country_object, "official_name", country_name)} {country_flag}'
+                geo_meta = _build_stop_geo_metadata_batch([(float(latitude), float(longitude))])[0]
+                timezone, country_name, admin1, admin2, city, official_name, country_code = geo_meta
 
                 cursor.execute(
-                    '''REPLACE INTO stops(id, stopName, rilIdentifier, latitude, longitude, timezone, countryName,
-                                          admin1State, admin2Dist, city, officialName, countryCode) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (station_json['id'], stop_name, station_ril, latitude, longitude, timezone, country_name, admin1, admin2, city, official_name, country_code))
+                    '''INSERT INTO stops(id, stopName, latitude, longitude, timezone, countryName,
+                                         admin1State, admin2Dist, city, officialName, countryCode)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET
+                           stopName = excluded.stopName,
+                           latitude = excluded.latitude,
+                           longitude = excluded.longitude,
+                           timezone = excluded.timezone,
+                           countryName = excluded.countryName,
+                           admin1State = excluded.admin1State,
+                           admin2Dist = excluded.admin2Dist,
+                           city = excluded.city,
+                           officialName = excluded.officialName,
+                           countryCode = excluded.countryCode''',
+                    (station_json['id'], stop_name, latitude, longitude, timezone, country_name, admin1, admin2, city, official_name, country_code))
                 conn.commit()
 
                 if on_download:
@@ -1756,27 +2193,46 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
     # Sicherheits-Check: Falls ausnahmsweise noch unbekannte Haltestellen fehlen
     all_stop_ids = set()
     missing_stops_dict = {}
+    embedded_stations = {}
     for d in user_data:
         t = d.get('checkin', {})
-        if t.get('origin', {}).get('id'):
-            s_id = t['origin']['id']
-            all_stop_ids.add(s_id)
-            missing_stops_dict[s_id] = t['origin'].get('name')
-        if t.get('destination', {}).get('id'):
-            s_id = t['destination']['id']
-            all_stop_ids.add(s_id)
-            missing_stops_dict[s_id] = t['destination'].get('name')
+        for side in ('origin', 'destination'):
+            side_obj = t.get(side) or {}
+            s_id = side_obj.get('id')
+            if s_id:
+                all_stop_ids.add(s_id)
+                missing_stops_dict[s_id] = side_obj.get('name')
+                st_sub = side_obj.get('station')
+                if isinstance(st_sub, dict) and st_sub.get('latitude') is not None and st_sub.get('longitude') is not None:
+                    st_copy = dict(st_sub)
+                    st_copy.setdefault('id', s_id)
+                    if not st_copy.get('name') and side_obj.get('name'):
+                        st_copy['name'] = side_obj.get('name')
+                    embedded_stations[s_id] = st_copy
 
     missing_stop_ids = []
     if all_stop_ids:
         placeholders = ','.join(['?'] * len(all_stop_ids))
-        cursor.execute(f"SELECT id FROM stops WHERE id IN ({placeholders})", list(all_stop_ids))
+        cursor.execute(
+            f"""SELECT id FROM stops
+                WHERE id IN ({placeholders})
+                  AND latitude IS NOT NULL AND longitude IS NOT NULL
+                  AND TRIM(CAST(latitude AS TEXT)) NOT IN ('', 'None', 'none')
+                  AND TRIM(CAST(longitude AS TEXT)) NOT IN ('', 'None', 'none')""",
+            list(all_stop_ids)
+        )
         existing_ids = {r[0] for r in cursor.fetchall()}
         missing_stop_ids = list(all_stop_ids - existing_ids)
 
-    for s_id in missing_stop_ids:
+    embedded_to_upsert = [embedded_stations[s_id] for s_id in missing_stop_ids if s_id in embedded_stations]
+    if embedded_to_upsert:
+        upsert_stops_from_station_objects(conn, embedded_to_upsert)
+    api_missing_stop_ids = [s_id for s_id in missing_stop_ids if s_id not in embedded_stations]
+
+    for s_id in api_missing_stop_ids:
         get_or_fetch_stop_info(conn, api_token, s_id, missing_stops_dict.get(s_id))
 
+    trip_stopovers_cache = {}
     total_rides = len(user_data)
     current_ride = 0
 
@@ -1930,18 +2386,29 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
         else:
             tags = None
 
-        try:
-            inter_stations = all_inter_stations.get(str(trip_id), [])
-            inter_stations_ids = [d['id'] for d in inter_stations]
-            origin_index = inter_stations_ids.index(origin_id)
-            destination_index = inter_stations_ids.index(destination_id, origin_index + 1)
-            inter_stops_number = destination_index - origin_index - 1
-            inter_stops = json.dumps([(f'{d["name"]} ({d.get("rilIdentifier")})' if d.get("rilIdentifier") else (
-                d["name"] if d["name"] != 'Braunschweig Hbf ZOB' else 'Braunschweig Hbf (HBS)'))
-                                      for d in inter_stations[origin_index + 1:destination_index]], ensure_ascii=False)
-        except Exception:
-            inter_stops_number = None
-            inter_stops = None
+        origin_stopover_id = origin.get('stopoverId')
+        destination_stopover_id = destination.get('stopoverId')
+        origin_platform_planned = origin.get('departurePlatformPlanned') or origin.get('arrivalPlatformPlanned')
+        origin_platform_real = origin.get('departurePlatformReal') or origin.get('platform') or origin.get('arrivalPlatformReal')
+        destination_platform_planned = destination.get('arrivalPlatformPlanned') or destination.get('departurePlatformPlanned')
+        destination_platform_real = destination.get('arrivalPlatformReal') or destination.get('platform') or destination.get('departurePlatformReal')
+        origin_cancelled = 1 if origin.get('cancelled') else 0
+        destination_cancelled = 1 if destination.get('cancelled') else 0
+
+        stopovers_norm = []
+        if trip_id is not None:
+            raw_trip_stops = (all_inter_stations.get(str(trip_id)) or all_inter_stations.get(trip_id)) if all_inter_stations else None
+            if raw_trip_stops:
+                stopovers_norm = _normalize_api_stopovers(raw_trip_stops)
+            else:
+                trip_id_int = int(trip_id)
+                if trip_id_int not in trip_stopovers_cache:
+                    trip_stopovers_cache[trip_id_int] = _load_trip_stopovers_normalized(cursor, trip_id_int)
+                stopovers_norm = trip_stopovers_cache[trip_id_int]
+
+        origin_stop_index, destination_stop_index, inter_stops, inter_stops_number = _resolve_stop_indices_and_inter_stops(
+            stopovers_norm, origin, destination
+        )
 
         if inter_stops is None and trip_id:
             cursor.execute(
@@ -1962,8 +2429,11 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
             '''REPLACE INTO journeys(statusId, userId, username, body, bodyMentions, business, visibility, likes,
                                      isLikable, tripId, hafasId, lineName, operatorName, operatorId, distance,
                                      distanceStraightLine, distanceToPrevJourney, routeColor, routeTextColor, category,
-                                     points, journeyNumber, clientId, clientName, originId, destinationId, lineNumber,
-                                     moderationNotes, lockVisibility, hideBody, createdAt, departurePlanned,
+                                     points, journeyNumber, clientId, clientName, originId, destinationId,
+                                     originStopoverId, destinationStopoverId, originStopIndex, destinationStopIndex,
+                                     originPlatformPlanned, originPlatformReal, destinationPlatformPlanned, destinationPlatformReal,
+                                     originCancelled, destinationCancelled,
+                                     lineNumber, moderationNotes, lockVisibility, hideBody, createdAt, departurePlanned,
                                      departureFromRealtime, departureManual, departureFinal, arrivalPlanned,
                                      arrivalFromRealtime, arrivalManual, arrivalFinal, realtimeAvailability,
                                      realtimeFromDataprovider, departureDelay, arrivalDelay, durationPlanned,
@@ -1971,11 +2441,16 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
                                      travelClass, ticket, passengerRights, role, seat, socialStatus, trainUtilization,
                                      wagon, tags, event, interStops, interStopsNumber)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?, ?, ?, ?, ?)''',
             (status_id, user_id, user_name, body, body_mentions, business, visibility, likes, is_likeable, trip_id,
              hafas_id, line_name, operator_name, operator_id, journey_distance, dist_straight_line, dist_to_prev,
              route_color, route_text_color, train_type, journey_points, journey_number, client_id, client_name,
-             origin_id, destination_id, line_number, moderation_notes, lock_visibility, hide_body, created_at,
+             origin_id, destination_id,
+             origin_stopover_id, destination_stopover_id, origin_stop_index, destination_stop_index,
+             origin_platform_planned, origin_platform_real, destination_platform_planned, destination_platform_real,
+             origin_cancelled, destination_cancelled,
+             line_number, moderation_notes, lock_visibility, hide_body, created_at,
              departure_planned, departure_from_realtime, departure_manual, departure_final, arrival_planned,
              arrival_from_realtime, arrival_manual, arrival_final, realtime_availability, realtime_from_dataprovider,
              departure_delay, arrival_delay, duration_planned, duration_real, time_delta, locomotive_class,
@@ -2115,32 +2590,50 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
         # Mengengerüste für Schritte 2, 3 und 4 ermitteln
         all_stop_ids = set()
         missing_stops_dict = {}
+        embedded_stations = {}
         for d in user_statuses:
             t = d.get('checkin', {})
-            if t.get('origin', {}).get('id'):
-                s_id = t['origin']['id']
-                all_stop_ids.add(s_id)
-                missing_stops_dict[s_id] = t['origin'].get('name')
-            if t.get('destination', {}).get('id'):
-                s_id = t['destination']['id']
-                all_stop_ids.add(s_id)
-                missing_stops_dict[s_id] = t['destination'].get('name')
+            for side in ('origin', 'destination'):
+                side_obj = t.get(side) or {}
+                s_id = side_obj.get('id')
+                if s_id:
+                    all_stop_ids.add(s_id)
+                    missing_stops_dict[s_id] = side_obj.get('name')
+                    st_sub = side_obj.get('station')
+                    if isinstance(st_sub, dict) and st_sub.get('latitude') is not None and st_sub.get('longitude') is not None:
+                        st_copy = dict(st_sub)
+                        st_copy.setdefault('id', s_id)
+                        if not st_copy.get('name') and side_obj.get('name'):
+                            st_copy['name'] = side_obj.get('name')
+                        embedded_stations[s_id] = st_copy
 
         missing_stop_ids = []
         if all_stop_ids:
             placeholders = ','.join(['?'] * len(all_stop_ids))
-            cursor.execute(f"SELECT id FROM stops WHERE id IN ({placeholders})", list(all_stop_ids))
+            cursor.execute(
+                f"""SELECT id FROM stops
+                    WHERE id IN ({placeholders})
+                      AND latitude IS NOT NULL AND longitude IS NOT NULL
+                      AND TRIM(CAST(latitude AS TEXT)) NOT IN ('', 'None', 'none')
+                      AND TRIM(CAST(longitude AS TEXT)) NOT IN ('', 'None', 'none')""",
+                list(all_stop_ids)
+            )
             existing_ids = {r[0] for r in cursor.fetchall()}
             missing_stop_ids = list(all_stop_ids - existing_ids)
 
-        total_missing_stops = len(missing_stop_ids)
+        embedded_to_upsert = [embedded_stations[s_id] for s_id in missing_stop_ids if s_id in embedded_stations]
+        api_missing_stop_ids = [s_id for s_id in missing_stop_ids if s_id not in embedded_stations]
+        total_missing_stops = len(api_missing_stop_ids)
 
-        cursor.execute("SELECT DISTINCT tripId FROM journeys WHERE username = ? AND interStops IS NOT NULL", (username,))
+        cursor.execute("SELECT tripId FROM synced_trips")
         known_trip_ids = {r[0] for r in cursor.fetchall()}
-        statuses_needing_inter = [
-            s for s in user_statuses
-            if (s.get('checkin') or {}).get('trip') not in known_trip_ids
-        ]
+        seen_trips_to_fetch = set()
+        statuses_needing_inter = []
+        for s in user_statuses:
+            t_id = (s.get('checkin') or {}).get('trip')
+            if t_id is not None and t_id not in known_trip_ids and t_id not in seen_trips_to_fetch:
+                seen_trips_to_fetch.add(t_id)
+                statuses_needing_inter.append(s)
         total_inter_trips = len(statuses_needing_inter)
         total_inter_batches = math.ceil(total_inter_trips / 50.0)
         total_rides = len(user_statuses)
@@ -2195,15 +2688,27 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
             return max(0, int(round(work_eta)))
 
         # ==========================================
-        # SCHRITT 2: Haltestellen herunterladen
+        # SCHRITT 2: Haltestellen laden (primär lokal aus Payload)
         # ==========================================
+        upserted_local = 0
+        if embedded_to_upsert:
+            upserted_local = upsert_stops_from_station_objects(conn, embedded_to_upsert)
+            local_msg = f"   📍 {upserted_local} Haltestellen lokal aus API-Koordinaten angereichert (0 API-Requests)."
+            print(local_msg)
+            safe_log(log_callback, local_msg)
+
         if total_missing_stops == 0:
-            report_progress(2, 'Haltestellen herunterladen', 0, 0, "Keine neuen Haltestellen nötig (alle gecacht)",
+            detail_msg = (
+                f"{upserted_local} Haltestellen lokal angereichert (0 API-Requests)"
+                if upserted_local > 0
+                else "Keine neuen Haltestellen nötig (alle gecacht)"
+            )
+            report_progress(2, 'Haltestellen herunterladen', 0, 0, detail_msg,
                             eta_seconds=compute_eta(2, 0, 0),
                             eta_based_on_history=(telemetry_samples > 0),
                             eta_sample_count=telemetry_samples)
         else:
-            init_s_msg = f"   🚏 Haltestellen-Countdown: Noch {total_missing_stops} neue Haltestellen zu laden... (Limit: {get_remaining()})"
+            init_s_msg = f"   🚏 Haltestellen-Countdown: Noch {total_missing_stops} neue Haltestellen per API zu laden... (Limit: {get_remaining()})"
             print(init_s_msg)
             safe_log(log_callback, init_s_msg)
 
@@ -2225,7 +2730,7 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                     sleep(1)
                 sleep_deduction_step2 += (time() - t_sl_start)
 
-            for idx, s_id in enumerate(missing_stop_ids):
+            for idx, s_id in enumerate(api_missing_stop_ids):
                 s_name_guess = missing_stops_dict.get(s_id)
                 tz, fetched_name, lat, lon = get_or_fetch_stop_info(conn, api_token, s_id, s_name_guess,
                                                                     rate_limit_callback=on_stop_rate_limit)
@@ -2284,6 +2789,8 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                                                           log_callback=log_callback,
                                                           progress_callback=on_inter_progress,
                                                           rate_limit_callback=on_inter_rate_limit)
+            if inter_stations:
+                save_trip_stopovers(conn, inter_stations)
             active_sec_step3 = (time() - t0_step3) - sleep_deduction_step3
             update_download_telemetry(conn, 'sec_per_inter_batch', active_sec_step3, total_inter_batches)
 
@@ -2484,7 +2991,7 @@ def create_user_meta_dataframe(conn: sqlite3.Connection, username: str | list[st
                     f'Gemeinsame Auswertung für {len(user_list)} Nutzer',
                     f"{(totalDist / 1000):.2f} km" if totalDist else "0 km",
                     f"{int(totalDur // 60)}:{int(totalDur % 60):02d}",
-                    "traewelling_analysis_v10.py"
+                    "traewelling_analysis_v11.py"
                 ]
             })
         return pd.DataFrame()
@@ -2506,7 +3013,7 @@ def create_user_meta_dataframe(conn: sqlite3.Connection, username: str | list[st
                 bio or 'N/A',
                 f"{totalDist / 1000} km",
                 f"{int(totalDur/60)}:{totalDur%60:02d}",
-                "traewelling_analysis_v10.py"
+                "traewelling_analysis_v11.py"
             ]
         })
     return pd.DataFrame()
@@ -2536,7 +3043,7 @@ def create_shared_meta_dataframe(conn: sqlite3.Connection, usernames: list[str],
         ],
         "Wert": [
             datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
-            "traewelling_analysis_v10.py",
+            "traewelling_analysis_v11.py",
             start_date if start_date else "Kein Startdatum (Alle)",
             end_date if end_date else "Kein Enddatum (Alle)",
             f'{len(usernames)}',
@@ -2582,8 +3089,8 @@ AVAILABLE_GROUP_COLUMNS = {
     'destination.admin1State': {'sql': 'destination.admin1State', 'label': 'Ziel-Bundesland/Region', 'category': 'Haltestellen & Geografie'},
     'origin.countryName': {'sql': 'origin.countryName', 'label': 'Start-Land', 'category': 'Haltestellen & Geografie'},
     'destination.countryName': {'sql': 'destination.countryName', 'label': 'Ziel-Land', 'category': 'Haltestellen & Geografie'},
-    'origin.rilIdentifier': {'sql': 'origin.rilIdentifier', 'label': 'Start-RIL100', 'category': 'Haltestellen & Geografie'},
-    'destination.rilIdentifier': {'sql': 'destination.rilIdentifier', 'label': 'Ziel-RIL100', 'category': 'Haltestellen & Geografie'},
+    'originPlatformReal': {'sql': 'j.originPlatformReal', 'label': 'Start-Gleis/Steig', 'category': 'Haltestellen & Geografie'},
+    'destinationPlatformReal': {'sql': 'j.destinationPlatformReal', 'label': 'Ziel-Gleis/Steig', 'category': 'Haltestellen & Geografie'},
     'origin.timezone': {'sql': 'origin.timezone', 'label': 'Start-Zeitzone', 'category': 'Haltestellen & Geografie'},
     'destination.timezone': {'sql': 'destination.timezone', 'label': 'Ziel-Zeitzone', 'category': 'Haltestellen & Geografie'},
     # System & Zeit-Ableitungen
@@ -7013,6 +7520,17 @@ Tabelle journeys (Alias j):
   realtimeFromDataprovider BOOLEAN (1 = Echtzeitdaten direkt vom Betreiber/Provider, 0 = sonstig),
   originId INTEGER (FK zu stops.id),
   destinationId INTEGER (FK zu stops.id),
+  tripId INTEGER (Träwelling-Fahrt-/Zuglauf-ID, FK-Basis für JOIN mit trip_stopovers),
+  originStopoverId INTEGER,
+  destinationStopoverId INTEGER,
+  originStopIndex INTEGER (Index des Einstiegshalts innerhalb trip_stopovers.stopIndex),
+  destinationStopIndex INTEGER (Index des Ausstiegshalts innerhalb trip_stopovers.stopIndex),
+  originPlatformPlanned TEXT (Geplantes Gleis/Steig am Start),
+  originPlatformReal TEXT (Reales Gleis/Steig am Start),
+  destinationPlatformPlanned TEXT (Geplantes Gleis/Steig am Ziel),
+  destinationPlatformReal TEXT (Reales Gleis/Steig am Ziel),
+  originCancelled BOOLEAN (1 = Starthalt ausgefallen),
+  destinationCancelled BOOLEAN (1 = Zielhalt ausgefallen),
   interStopsNumber INTEGER,
   interStops TEXT (JSON-Array der Zwischenhalte als Strings, z. B. '["Station A", "Station B"]'),
   locomotiveClass TEXT (Baureihe z. B. '401', '412', '423'),
@@ -7022,8 +7540,7 @@ Tabelle journeys (Alias j):
 
 Tabelle stops (Alias s, o für origin, d für destination):
   id INTEGER PRIMARY KEY,
-  stopName TEXT (z. B. 'Frankfurt(Main)Hbf', 'Hamburg Hbf'),
-  rilIdentifier TEXT (z. B. 'FF', 'AA'),
+  stopName TEXT (sauberer API-Haltestellenname, z. B. 'Frankfurt(Main)Hbf', 'Hamburg Hbf', 'Braunschweig Hbf'),
   latitude TEXT, longitude TEXT,
   countryCode TEXT (2-stelliger ISO-Alpha-2-Code, z. B. 'DE', 'AT', 'CH', 'NL', 'FR'),
   countryName TEXT (WICHTIG: Enthält IMMER den deutschen Namen PLUS Flaggen-Emoji, z. B. 'Deutschland 🇩🇪', 'Österreich 🇦🇹'),
@@ -7031,12 +7548,35 @@ Tabelle stops (Alias s, o für origin, d für destination):
   admin2Dist TEXT (Bezirk/Kreis PLUS Flaggen-Emoji),
   city TEXT (Stadtname ohne Flagge, z. B. 'Braunschweig', 'Frankfurt')
 
+Tabelle trip_stopovers (Alias ts) – vollständiger Fahrtverlauf inkl. Vorlauf, Zwischenhalten und Nachlauf:
+  tripId INTEGER NOT NULL,
+  stopIndex INTEGER NOT NULL (0-basierte Reihenfolge der Halte entlang des gesamten Zuglaufs),
+  stopoverId INTEGER,
+  stationId INTEGER NOT NULL (FK zu stops.id),
+  arrivalPlanned TEXT, arrivalReal TEXT, arrivalDelay INTEGER (Minuten),
+  departurePlanned TEXT, departureReal TEXT, departureDelay INTEGER (Minuten),
+  arrivalPlatformPlanned TEXT, arrivalPlatformReal TEXT,
+  departurePlatformPlanned TEXT, departurePlatformReal TEXT,
+  platform TEXT,
+  cancelled BOOLEAN DEFAULT 0,
+  PRIMARY KEY (tripId, stopIndex)
+  -- Segment-Filter bei JOIN journeys j JOIN trip_stopovers ts ON j.tripId = ts.tripId JOIN stops s ON ts.stationId = s.id:
+  --   * Vorlauf (Halte vor Einstieg):      ts.stopIndex < j.originStopIndex
+  --   * Einstiegshalt:                     ts.stopIndex = j.originStopIndex
+  --   * Zwischenhalte (genutzter Abschnitt): ts.stopIndex > j.originStopIndex AND ts.stopIndex < j.destinationStopIndex
+  --   * Ausstiegshalt:                     ts.stopIndex = j.destinationStopIndex
+  --   * Nachlauf (Halte nach Ausstieg):    ts.stopIndex > j.destinationStopIndex
+  -- Beispiel (alle durchfahrenen Zwischenhalte einer Fahrt mit Verspätung/Gleis):
+  --   SELECT j.lineName, ts.stopIndex, s.stopName, ts.arrivalDelay, ts.departurePlatformReal
+  --   FROM journeys j JOIN trip_stopovers ts ON j.tripId = ts.tripId JOIN stops s ON ts.stationId = s.id
+  --   WHERE ts.stopIndex > j.originStopIndex AND ts.stopIndex < j.destinationStopIndex;
+
 WICHTIGE REGELN & BEST PRACTICES:
 1. SICHERHEIT & SCOPE: Das Backend filtert die Tabelle `journeys` automatisch auf die berechtigten User und den gewählten Zeitraum. Du musst KEINE User- oder Datums-Filterlisten in deine WHERE-Klauseln einbauen, es sei denn, der Nutzer schränkt in seiner Frage explizit ein (z. B. nach einer bestimmten Linie, Stadt oder Kategorie). Schreibe einfach ganz normale SELECT-Abfragen auf `journeys`.
 2. UMGANG MIT LÄNDERN & REGIONEN:
    - Da `countryName`, `admin1State` und `admin2Dist` in der DB ein Flaggen-Emoji enthalten (z. B. 'Deutschland 🇩🇪'), nutze für exakte Vergleiche idealerweise den ISO-Code `countryCode` (z. B. `o.countryCode = 'DE'` oder `o.countryCode != 'DE'`) ODER arbeite mit `LIKE 'Deutschland%'` bzw. `NOT LIKE 'Deutschland%'`.
    - Verwende bei Ländern oder Bundesländern NIEMALS einfache Vergleiche wie `o.countryName = 'Deutschland'` oder `originCountry = 'Deutschland'`.
-3. KOMPLEXE ANALYSEN & MEHRERE REIHEN (z. B. erste/letzte Ausreise, Einreise, Grenzübertritte):
+3. KOMPLEXE ANALYSEn & MEHRERE REIHEN (z. B. erste/letzte Ausreise, Einreise, Grenzübertritte):
    - Vermeide unübersichtliche oder verschachtelte `WITH`-Ketten, die SQLite-Syntaxfehler erzeugen können.
    - Wenn du mehrere Abfragen kombinierst (z. B. "Letzte Fahrt raus" und "Erste Fahrt rein"), nutze saubere Subqueries mit `UNION ALL`:
      SELECT * FROM (
@@ -7114,8 +7654,8 @@ WICHTIGE REGELN & BEST PRACTICES:
    - Bei Begriffen mit unterschiedlichen Schreibweisen oder Varianten (z. B. "zuhause" vs. "zu Hause" vs. "nach hause"), baue IMMER eine kombinierte OR-Klausel auf (`LOWER(j.body) LIKE '%zuhause%' OR LOWER(j.body) LIKE '%zu hause%' OR LOWER(j.body) LIKE '%nach hause%'`).
 
 13. STRIKTES VERBOT VON EXAKTEN HALTESTELLEN-NAMEN OHNE VORHERIGEN LOOKUP (NAMENSAUFLÖSUNG & RELATIONEN):
-   - WICHTIGSTE DB-EIGENSCHAFT: Haltestellen in `stops.stopName` enthalten in der Datenbank fast immer den Stadtnamen als Präfix (z. B. 'Braunschweig, Pockelsstraße', 'Braunschweig, Rathaus', 'Braunschweig, Mühlenpfortstraße') oder ein angehängtes RIL100-Kürzel (z. B. 'Braunschweig Hbf (HBS)', 'Frankfurt(Main)Hbf (FF)').
-   - STRIKTES VERBOT FÜR RUNDE 1: Verwende in Runde 1 NIEMALS `stopName = '...'` oder `stopName IN ('Name1', 'Name2', ...)` mit vom Nutzer genannten Namen! Das führt wegen fehlender Städtenamen oder RIL100-Kürzel zu 0 Treffern!
+   - WICHTIGSTE DB-EIGENSCHAFT: Haltestellen in `stops.stopName` enthalten in der Datenbank häufig den Stadtnamen als Präfix (z. B. 'Braunschweig, Pockelsstraße', 'Braunschweig, Rathaus', 'Braunschweig, Mühlenpfortstraße') oder abweichende Schreibweisen (z. B. 'Braunschweig Hbf', 'Frankfurt(Main)Hbf').
+   - STRIKTES VERBOT FÜR RUNDE 1: Verwende in Runde 1 NIEMALS `stopName = '...'` oder `stopName IN ('Name1', 'Name2', ...)` mit vom Nutzer genannten Namen! Das führt wegen abweichender Städtenamen-Präfixe oder Formatierungen zu 0 Treffern!
    - GOLDENE REGEL FÜR VERBINDUNGS- UND RICHTUNGSFRAGEN ("Welche Haltestellen nutze ich VON X und welche ZU X?"):
      1. Verwende bei Fragen nach beiden Richtungen (ab X vs. nach X) NIEMALS eine einzige kombinierte `OR`-Abfrage über `o.stopName` und `d.stopName`, sondern lege ZWINGEND ZWEI GETRENNTE SQL-Actions in `"actions"` an!
      2. Gruppiere dabei jeweils NUR nach der Gegenhaltestelle, damit verschiedene Schreibweisen der Referenzhaltestelle X (wie 'Braunschweig Michelfelderplatz' und 'Michelfelderplatz, Braunschweig') automatisch zusammengezählt werden:
@@ -7136,17 +7676,8 @@ WICHTIGE REGELN & BEST PRACTICES:
           GROUP BY o.stopName
           ORDER BY fahrten DESC;
      3. Halte `LIKE`-Bedingungen so einfach wie möglich: Nutze den markanten Wortstamm (z. B. `LOWER(o.stopName) LIKE '%michelfelder%'` oder `LOWER(s.stopName) LIKE '%mühlenpfor%'`), statt fehleranfällige, mehrfach verschachtelte `REPLACE`-Ketten zu bauen.
-   - ZWISCHENHALTE (`interStops`) MITPRÜFEN:
-     Wenn der Nutzer nach Haltestellen auf einer Strecke fragt oder bestimmte genannte Haltestellen nicht als Start/Ziel (`originId`/`destinationId`) auftauchen, prüfe zusätzlich (oder über `"requires_followup": true`), ob diese Haltestellen als Zwischenhalt in `j.interStops` durchfahren wurden:
-     SELECT o.stopName AS start_halt, d.stopName AS ziel_halt, j.lineName, j.interStops, COUNT(*) AS fahrten
-     FROM journeys j
-     JOIN stops o ON j.originId = o.id
-     JOIN stops d ON j.destinationId = d.id
-     WHERE (
-         LOWER(o.stopName) LIKE '%michelfelder%'
-         OR LOWER(d.stopName) LIKE '%michelfelder%'
-       )
-     GROUP BY o.stopName, d.stopName, j.lineName, j.interStops;
+   - ZWISCHENHALTE (`trip_stopovers` / `interStops`) MITPRÜFEN:
+     Wenn der Nutzer nach Haltestellen auf einer Strecke, nach Vorlauf/Nachlauf, Gleisen oder Ausfällen fragt, nutze bevorzugt `trip_stopovers` (`ts.stopIndex < j.originStopIndex` für Vorlauf, `ts.stopIndex > j.originStopIndex AND ts.stopIndex < j.destinationStopIndex` für Zwischenhalte, `ts.stopIndex > j.destinationStopIndex` für Nachlauf) oder prüfe `j.interStops`.
    - ALLGEMEINER KANDIDATEN-LOOKUP (wenn nach mehreren losen Haltestellen oder Betreibern gefragt wird):
      Nutze `"requires_followup": true` und suche in Runde 1 IMMER mit `OR`-verknüpften `LIKE '%wortstamm%'`-Bedingungen (z. B. `LOWER(s.stopName) LIKE '%pockel%' OR LOWER(s.stopName) LIKE '%mühlenpfort%' OR LOWER(s.stopName) LIKE '%rathaus%'`), niemals mit `IN (...)`. Erst in Runde 2 darfst du die in Runde 1 gefundenen exakten `stopName`-Werte aus der Datenbank für `=` oder `IN (...)` verwenden.
    - RÜCKFRAGE BEI UNSICHERHEIT:
@@ -7314,13 +7845,13 @@ AKTUELLE NUTZERFRAGE:
             )
 
             # Sicherheitsnetz: Wandelt exakte stopName IN ('A', 'B') Abfragen ohne Wildcards
-            # automatisch in tolerante LIKE-Abfragen um (wichtig wegen Ortspräfixen & RIL100-Codes)
+            # automatisch in tolerante LIKE-Abfragen um (wichtig wegen Ortspräfixen)
             def _replace_stopname_in(match):
                 col_expr = match.group(1)
                 inner_items = re.findall(r"'([^']+)'", match.group(2))
                 if not inner_items:
                     return match.group(0)
-                # Nur umwandeln, wenn keine RIL100-Klammern und keine Kommas (wie 'Stadt, Halt') enthalten sind
+                # Nur umwandeln, wenn keine Klammern und keine Kommas (wie 'Stadt, Halt') enthalten sind
                 if all(',' not in item and '(' not in item for item in inner_items):
                     like_parts = [
                         f"LOWER(REPLACE(REPLACE({col_expr}, ' ', ''), '-', '')) LIKE '%{re.sub(r'[\s\-]+', '', item.lower())}%'"
@@ -7526,7 +8057,7 @@ ERGEBNISSE DER AUSGEFÜHRTEN TEILABFRAGEN UND ANALYSEN ({len(executed_steps)} Sc
 {combined_steps_summary}
 
 WICHTIGE REGELN FÜR DIE ZUSAMMENFASSUNG VON HALTESTELLEN & RICHTUNGEN:
-- In der Datenbank existieren für dieselbe physische Haltestelle oft unterschiedliche Schreibweisen (z. B. 'Braunschweig Mittelweg', 'Braunschweig, Mittelweg', 'Mittelweg, Braunschweig', 'BS, ...' oder 'Braunschweig Hbf', 'Braunschweig Hbf (HBS)', 'Hauptbahnhof, Braunschweig' oder Tippfehler-Varianten wie 'Mühlenpfordtstraße' vs. 'Mühlenpfortstraße').
+- In der Datenbank existieren für dieselbe physische Haltestelle oft unterschiedliche Schreibweisen (z. B. 'Braunschweig Mittelweg', 'Braunschweig, Mittelweg', 'Mittelweg, Braunschweig', 'BS, ...' oder 'Braunschweig Hbf', 'Hauptbahnhof, Braunschweig' oder Tippfehler-Varianten wie 'Mühlenpfordtstraße' vs. 'Mühlenpfortstraße').
 - Addiere für jede Richtung ALLE Schreibweisen derselben physischen Haltestelle zu einer Gesamtsumme zusammen (z. B. 76 + 1 = 77 Fahrten) und weise in einer kurzen Fußnote transparent darauf hin, aus welchen DB-Schreibweisen sich die Summe zusammensetzt.
 - Verwechsle NIEMALS eine andere Schreibweise derselben Haltestelle (wie 'Michelfelderplatz, Braunschweig' statt 'Braunschweig Michelfelderplatz') mit der Gegenrichtung! Maßgeblich für die Richtung ist ausschließlich, ob die Haltestelle als Start (`origin` / `start_halt`) oder als Ziel (`destination` / `ziel_halt`) abgefragt wurde.
 
@@ -7661,7 +8192,7 @@ if __name__ == '__main__':
     api_token = log_onto_traewelling(conn)
     
     print("\n" + "="*50)
-    print("🚂 STARTE TRÄWELLING ANALYSE (v10)")
+    print("🚂 STARTE TRÄWELLING ANALYSE (v11)")
     print("="*50)
     
     fetch_and_analyse(include_stored_users=True, start_date='2026-08-01', end_date='2026-08-31', usernames='zug_pegnitzpfeil_freak')

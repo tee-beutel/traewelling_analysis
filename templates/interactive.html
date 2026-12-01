@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Interaktive Auswertung - {{ username }} (v10)</title>
+    <title>Interaktive Auswertung - {{ username }} (v11)</title>
 
     <!-- TomSelect für Multi-User Auswahl -->
     <link href="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/css/tom-select.default.min.css" rel="stylesheet">
@@ -470,6 +470,88 @@
             color: #92400e; padding: 4px 8px; border-radius: 5px;
             font-size: 11px; font-weight: 600; pointer-events: none;
             box-shadow: 0 1px 4px rgba(0,0,0,0.12);
+        }
+
+        /* Stopover Timeline im Fahrt-Inspektor */
+        .stopover-section-header {
+            display: flex; justify-content: space-between; align-items: center;
+            margin-bottom: 6px; font-size: 13px;
+        }
+        .stopover-details {
+            border: 1px dashed #cbd5e1; border-radius: 6px;
+            background: #f8fafc; margin: 6px 0; padding: 4px 8px;
+        }
+        .stopover-details > summary {
+            cursor: pointer; font-size: 12px; font-weight: 600; color: #475569;
+            padding: 3px 2px; user-select: none; list-style: none;
+        }
+        .stopover-details > summary::-webkit-details-marker { display: none; }
+        .stopover-details[open] > summary {
+            margin-bottom: 6px; border-bottom: 1px solid #e2e8f0; padding-bottom: 5px;
+        }
+        .stopover-timeline {
+            border: 1px solid #dce3e8; border-radius: 8px;
+            background: #ffffff; padding: 6px 10px;
+            max-height: 320px; overflow-y: auto;
+        }
+        .stopover-row {
+            display: grid; grid-template-columns: 16px 1fr auto auto; gap: 8px;
+            align-items: center; padding: 5px 4px; border-bottom: 1px solid #f1f5f9;
+            font-size: 12.5px;
+        }
+        .stopover-row:last-child { border-bottom: none; }
+        .stopover-row.seg-origin, .stopover-row.seg-destination {
+            background: #eef5fa; border-radius: 5px; padding: 6px 6px; font-weight: 600;
+        }
+        .stopover-row.seg-before, .stopover-row.seg-after {
+            color: #64748b;
+        }
+        .stopover-row.is-cancelled .stopover-name,
+        .stopover-row.is-cancelled .stopover-times {
+            text-decoration: line-through; color: #94a3b8;
+        }
+        .stopover-dot {
+            width: 10px; height: 10px; border-radius: 50%; margin: 0 auto;
+            border: 2px solid var(--primary); background: #fff;
+        }
+        .stopover-row.seg-origin .stopover-dot,
+        .stopover-row.seg-destination .stopover-dot {
+            background: var(--primary); width: 11px; height: 11px;
+        }
+        .stopover-row.seg-before .stopover-dot,
+        .stopover-row.seg-after .stopover-dot {
+            border-color: #94a3b8; width: 8px; height: 8px;
+        }
+        .stopover-row.is-cancelled .stopover-dot {
+            border-color: var(--danger); background: #fee2e2;
+        }
+        .stopover-times {
+            font-variant-numeric: tabular-nums; font-size: 12px; text-align: right; white-space: nowrap;
+        }
+        .stopover-time-planned-struck {
+            text-decoration: line-through; color: #94a3b8; margin-right: 4px; font-weight: 400;
+        }
+        .stopover-delay-badge {
+            display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 5px;
+            border-radius: 4px; margin-left: 4px;
+        }
+        .stopover-delay-ontime { background: #e8f5e9; color: #1b5e20; }
+        .stopover-delay-late { background: #ffebee; color: #b71c1c; }
+        .stopover-delay-early { background: #e3f2fd; color: #0d47a1; }
+        .stopover-plat {
+            font-size: 11.5px; padding: 2px 6px; border-radius: 4px;
+            background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; white-space: nowrap;
+        }
+        .stopover-plat-changed {
+            background: #fff3cd; color: #92400e; border-color: #f59e0b; font-weight: 700;
+        }
+        .stopover-cancelled-badge {
+            font-size: 10.5px; font-weight: 700; color: #b71c1c; background: #fee2e2;
+            border: 1px solid #fca5a5; border-radius: 4px; padding: 1px 5px; margin-left: 6px;
+        }
+        .stopover-seg-badge {
+            font-size: 10.5px; font-weight: 700; color: var(--primary); background: #dbeafe;
+            border-radius: 4px; padding: 1px 5px; margin-left: 6px;
         }
 
         /* Popups in nativen Karten */
@@ -1240,7 +1322,7 @@
             <select id="manualFilterCol" class="form-control" onchange="onManualFilterColChange()"></select>
         </div>
         <div id="manualFilterValContainer" style="margin-bottom: 16px;">
-            <label id="manualFilterValLabel" style="font-size:13px; font-weight:bold; display:block; margin-bottom:5px;">Exakter Wert (z. B. Fernverkehr, ICE 100, Braunschweig Hbf (HBS)):</label>
+            <label id="manualFilterValLabel" style="font-size:13px; font-weight:bold; display:block; margin-bottom:5px;">Exakter Wert (z. B. Fernverkehr, ICE 100, Braunschweig Hbf):</label>
             <select id="manualFilterVal" placeholder="Tippen zum Suchen oder aus Liste wählen..."></select>
         </div>
         <div id="manualFilterDelayContainer" style="margin-bottom: 16px; display: none;">
@@ -4905,6 +4987,147 @@
         });
     }
 
+    function buildStopoversInspectorHtml(stopovers, fallbackInterStops) {
+        if (!Array.isArray(stopovers) || stopovers.length === 0) {
+            const stopsList = Array.isArray(fallbackInterStops) ? fallbackInterStops : [];
+            return `
+                <div style="margin-bottom:15px;">
+                    <strong style="font-size:13px;">🚉 Zwischenhalte (${stopsList.length}):</strong>
+                    <div style="max-height:150px; overflow-y:auto; background:#fafafa; border:1px solid #ddd; border-radius:6px; padding:8px; margin-top:5px; font-size:12.5px;">
+                        ${stopsList.length > 0 ? stopsList.map((s, i) => `${i+1}. ${escapeHtml(s)}`).join('<br>') : 'Keine Zwischenhalte gespeichert.'}
+                    </div>
+                </div>
+            `;
+        }
+
+        const fmtPair = (planned, real) => {
+            if (!planned && !real) return '';
+            if (planned && real && planned !== real) {
+                return `<span class="stopover-time-planned-struck">${escapeHtml(planned)}</span><b>${escapeHtml(real)}</b>`;
+            }
+            return `<b>${escapeHtml(real || planned)}</b>`;
+        };
+
+        const renderStopRow = (s) => {
+            const seg = s.segment || 'between';
+            const isCancelled = Boolean(s.cancelled);
+            const rowCls = `stopover-row seg-${seg}${isCancelled ? ' is-cancelled' : ''}`;
+
+            let segBadge = '';
+            if (seg === 'origin') segBadge = `<span class="stopover-seg-badge">Start</span>`;
+            else if (seg === 'destination') segBadge = `<span class="stopover-seg-badge">Ziel</span>`;
+
+            const cancelBadge = isCancelled ? `<span class="stopover-cancelled-badge">Ausfall</span>` : '';
+
+            let timeHtml = '';
+            const arrPlan = s.arrivalPlannedLocal;
+            const arrReal = s.arrivalRealLocal;
+            const depPlan = s.departurePlannedLocal;
+            const depReal = s.departureRealLocal;
+            if (seg === 'origin') {
+                const depStr = fmtPair(depPlan, depReal) || fmtPair(arrPlan, arrReal);
+                timeHtml = depStr ? `Ab ${depStr}` : '–';
+            } else if (seg === 'destination') {
+                const arrStr = fmtPair(arrPlan, arrReal) || fmtPair(depPlan, depReal);
+                timeHtml = arrStr ? `An ${arrStr}` : '–';
+            } else {
+                const hasArr = Boolean(arrPlan || arrReal);
+                const hasDep = Boolean(depPlan || depReal);
+                if (hasArr && hasDep && (arrPlan !== depPlan || arrReal !== depReal)) {
+                    timeHtml = `An ${fmtPair(arrPlan, arrReal)} · Ab ${fmtPair(depPlan, depReal)}`;
+                } else if (hasDep) {
+                    timeHtml = fmtPair(depPlan, depReal);
+                } else if (hasArr) {
+                    timeHtml = fmtPair(arrPlan, arrReal);
+                } else {
+                    timeHtml = '–';
+                }
+            }
+
+            let delayVal = null;
+            if (seg === 'origin') delayVal = s.departureDelay;
+            else if (seg === 'destination') delayVal = s.arrivalDelay;
+            else delayVal = (s.arrivalDelay !== null && s.arrivalDelay !== undefined) ? s.arrivalDelay : s.departureDelay;
+
+            let delayBadge = '';
+            if (delayVal !== null && delayVal !== undefined) {
+                const dNum = Number(delayVal);
+                if (!Number.isNaN(dNum)) {
+                    if (dNum > 0) delayBadge = `<span class="stopover-delay-badge stopover-delay-late">+${dNum}'</span>`;
+                    else if (dNum < 0) delayBadge = `<span class="stopover-delay-badge stopover-delay-early">${dNum}'</span>`;
+                    else delayBadge = `<span class="stopover-delay-badge stopover-delay-ontime">±0'</span>`;
+                }
+            }
+
+            let platPlan = null;
+            let platReal = null;
+            if (seg === 'origin') {
+                platPlan = s.departurePlatformPlanned || s.arrivalPlatformPlanned;
+                platReal = s.departurePlatformReal || s.platform || s.arrivalPlatformReal;
+            } else if (seg === 'destination') {
+                platPlan = s.arrivalPlatformPlanned || s.departurePlatformPlanned;
+                platReal = s.arrivalPlatformReal || s.platform || s.departurePlatformReal;
+            } else {
+                platPlan = s.departurePlatformPlanned || s.arrivalPlatformPlanned;
+                platReal = s.departurePlatformReal || s.arrivalPlatformReal || s.platform;
+            }
+
+            let platHtml = `<span></span>`;
+            if (platPlan && platReal && String(platPlan) !== String(platReal)) {
+                platHtml = `<span class="stopover-plat stopover-plat-changed" title="Gleiswechsel (${escapeHtml(String(platPlan))} → ${escapeHtml(String(platReal))})">Gl. ${escapeHtml(String(platPlan))} → ${escapeHtml(String(platReal))}</span>`;
+            } else if (platReal || platPlan) {
+                platHtml = `<span class="stopover-plat">Gl. ${escapeHtml(String(platReal || platPlan))}</span>`;
+            }
+
+            return `
+                <div class="${rowCls}">
+                    <span class="stopover-dot" aria-hidden="true"></span>
+                    <div class="stopover-name">${escapeHtml(s.stopName || '')}${segBadge}${cancelBadge}</div>
+                    <div class="stopover-times">${timeHtml}${delayBadge}</div>
+                    <div>${platHtml}</div>
+                </div>
+            `;
+        };
+
+        const beforeStops = stopovers.filter(s => s.segment === 'before');
+        const mainStops = stopovers.filter(s => s.segment === 'origin' || s.segment === 'between' || s.segment === 'destination');
+        const afterStops = stopovers.filter(s => s.segment === 'after');
+
+        const beforeHtml = beforeStops.length > 0 ? `
+            <details class="stopover-details">
+                <summary>▸ Vorlauf: ${beforeStops.length} ${beforeStops.length === 1 ? 'Halt' : 'Halte'} vor Einstieg</summary>
+                <div>${beforeStops.map(renderStopRow).join('')}</div>
+            </details>
+        ` : '';
+
+        const mainHtml = mainStops.map(renderStopRow).join('');
+
+        const afterHtml = afterStops.length > 0 ? `
+            <details class="stopover-details">
+                <summary>▸ Nachlauf: ${afterStops.length} ${afterStops.length === 1 ? 'Halt' : 'Halte'} nach Ausstieg</summary>
+                <div>${afterStops.map(renderStopRow).join('')}</div>
+            </details>
+        ` : '';
+
+        const totalExtra = beforeStops.length + afterStops.length;
+        const headerSubtitle = totalExtra > 0
+            ? `${mainStops.length} Halte im Abschnitt (${stopovers.length} gesamt)`
+            : `${stopovers.length} Halte`;
+
+        return `
+            <div style="margin-bottom:15px;">
+                <div class="stopover-section-header">
+                    <strong>🚉 Fahrtverlauf (${headerSubtitle}):</strong>
+                </div>
+                <div class="stopover-timeline">
+                    ${beforeHtml}
+                    ${mainHtml}
+                    ${afterHtml}
+                </div>
+            </div>
+        `;
+    }
+
     function openStatusInspector(statusId, bannerMessage = null, isSuccess = true) {
         destroyStatusInspectorMap();
         const modal = document.getElementById('statusModal');
@@ -4922,6 +5145,7 @@
             }
             const j = data.journey;
             const stopsList = data.inter_stops || [];
+            const stopoversList = data.stopovers || [];
             const isOwnStatus = Boolean(data.is_own_status);
 
             let bannerHtml = '';
@@ -4961,12 +5185,7 @@
                     <strong>💬 Statustext:</strong> ${escapeHtml(j.body || '(Kein Text)')}
                 </div>
                 <div id="statusInspectorMap" style="height: 260px; width: 100%; border-radius: 8px; border: 1px solid #cbd5e1; margin-bottom: 15px; position: relative; overflow: hidden; background: #eef2f6;"></div>
-                <div style="margin-bottom:15px;">
-                    <strong style="font-size:13px;">🚉 Zwischenhalte (${stopsList.length}):</strong>
-                    <div style="max-height:150px; overflow-y:auto; background:#fafafa; border:1px solid #ddd; border-radius:6px; padding:8px; margin-top:5px; font-size:12.5px;">
-                        ${stopsList.length > 0 ? stopsList.map((s, i) => `${i+1}. ${escapeHtml(s)}`).join('<br>') : 'Keine Zwischenhalte gespeichert.'}
-                    </div>
-                </div>
+                ${buildStopoversInspectorHtml(stopoversList, stopsList)}
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
                     <a href="https://traewelling.de/status/${statusId}" target="_blank" class="btn btn-sm btn-outline">🔗 Auf Träwelling öffnen</a>
                     ${isOwnStatus ? `

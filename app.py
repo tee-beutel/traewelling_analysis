@@ -692,7 +692,7 @@ def login_token():
             'https://traewelling.de/api/v1/auth/user',
             headers={
                 'Authorization': f'Bearer {token}',
-                'User-Agent': 'TraewellingAnalysis_WebApp v10',
+                'User-Agent': 'TraewellingAnalysis_WebApp v11',
                 'Accept': 'application/json'
             },
             timeout=15
@@ -756,7 +756,7 @@ def callback():
     cid, csecret, red_uri = get_oauth_config()
     token_data = {'grant_type': 'authorization_code', 'client_id': cid, 'client_secret': csecret, 'redirect_uri': red_uri, 'code': code}
     
-    resp = requests.post(TOKEN_URL, data=token_data, headers={'User-Agent': 'TraewellingAnalysis_WebApp v10'})
+    resp = requests.post(TOKEN_URL, data=token_data, headers={'User-Agent': 'TraewellingAnalysis_WebApp v11'})
     if resp.status_code != 200: return f"Token-Fehler: {resp.text}", 400
 
     token_json = resp.json()
@@ -769,7 +769,7 @@ def callback():
         'https://traewelling.de/api/v1/auth/user', 
         headers={
             'Authorization': f'Bearer {access_token}',
-            'User-Agent': 'TraewellingAnalysis_WebApp v10',
+            'User-Agent': 'TraewellingAnalysis_WebApp v11',
             'Accept': 'application/json'
         }
     )
@@ -1462,7 +1462,7 @@ def debug_api_check(check_type, item_id):
             resp = requests.get(f'https://traewelling.de/api/v1/status/{item_id}', headers={
                 'accept': 'application/json',
                 'Authorization': f'Bearer {api_token}',
-                'User-Agent': 'TraewellingAnalysis_WebApp v10'
+                'User-Agent': 'TraewellingAnalysis_WebApp v11'
             })
             if resp.status_code == 401:
                 new_token = ta.refresh_oauth_token(conn, username, force=True)
@@ -1471,7 +1471,7 @@ def debug_api_check(check_type, item_id):
                     resp = requests.get(f'https://traewelling.de/api/v1/status/{item_id}', headers={
                         'accept': 'application/json',
                         'Authorization': f'Bearer {api_token}',
-                        'User-Agent': 'TraewellingAnalysis_WebApp v10'
+                        'User-Agent': 'TraewellingAnalysis_WebApp v11'
                     })
 
             if resp.status_code == 404:
@@ -1522,7 +1522,7 @@ def debug_api_check(check_type, item_id):
             resp = requests.get(f'https://traewelling.de/api/v1/stations/{item_id}', headers={
                 'accept': 'application/json',
                 'Authorization': f'Bearer {api_token}',
-                'User-Agent': 'TraewellingAnalysis_WebApp v10'
+                'User-Agent': 'TraewellingAnalysis_WebApp v11'
             })
             if resp.status_code == 401:
                 new_token = ta.refresh_oauth_token(conn, username, force=True)
@@ -1531,7 +1531,7 @@ def debug_api_check(check_type, item_id):
                     resp = requests.get(f'https://traewelling.de/api/v1/stations/{item_id}', headers={
                         'accept': 'application/json',
                         'Authorization': f'Bearer {api_token}',
-                        'User-Agent': 'TraewellingAnalysis_WebApp v10'
+                        'User-Agent': 'TraewellingAnalysis_WebApp v11'
                     })
             if resp.status_code == 404:
                 return jsonify({'success': True, 'api_data': None, 'differs': True, 'diff_reasons': [
@@ -1650,6 +1650,16 @@ def debug_reload_status():
         'realtimeFromDataprovider': 'Echtzeit von Datenprovider',
         'interStops': 'Zwischenhalte',
         'interStopsNumber': 'Anzahl Zwischenhalte',
+        'originStopoverId': 'Start-Stopover-ID',
+        'destinationStopoverId': 'Ziel-Stopover-ID',
+        'originStopIndex': 'Start-Halt-Index',
+        'destinationStopIndex': 'Ziel-Halt-Index',
+        'originPlatformPlanned': 'Start-Gleis (Plan)',
+        'originPlatformReal': 'Start-Gleis (Real)',
+        'destinationPlatformPlanned': 'Ziel-Gleis (Plan)',
+        'destinationPlatformReal': 'Ziel-Gleis (Real)',
+        'originCancelled': 'Start-Halt ausgefallen',
+        'destinationCancelled': 'Ziel-Halt ausgefallen',
         'locomotiveClass': 'Baureihe',
         'vehicleNumber': 'Fahrzeug-/Triebzugnummer',
         'wagonClass': 'Wagenklasse',
@@ -2230,9 +2240,131 @@ def api_interactive_status_detail(status_id):
         return jsonify({'error': 'Fahrt nicht in Datenbank gefunden.'}), 404
     cur.execute("SELECT 1 FROM polylines WHERE statusId = ?", (status_id,))
     polyline_cached = cur.fetchone() is not None
-    conn.close()
 
     d = dict(row)
+    stopovers_raw = []
+    trip_id = d.get('tripId')
+    if trip_id is not None:
+        cur.execute("""
+            SELECT ts.tripId, ts.stopIndex, ts.stopoverId, ts.stationId,
+                   ts.arrivalPlanned, ts.arrivalReal, ts.arrivalDelay,
+                   ts.departurePlanned, ts.departureReal, ts.departureDelay,
+                   ts.arrivalPlatformPlanned, ts.arrivalPlatformReal,
+                   ts.departurePlatformPlanned, ts.departurePlatformReal,
+                   ts.platform, ts.cancelled,
+                   s.stopName, s.city, s.timezone, s.latitude, s.longitude
+            FROM trip_stopovers ts
+            LEFT JOIN stops s ON ts.stationId = s.id
+            WHERE ts.tripId = ?
+            ORDER BY ts.stopIndex ASC
+        """, (trip_id,))
+        stopovers_raw = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    def _fmt_local_hhmm(utc_str, tz_str):
+        if not utc_str:
+            return None
+        dt = ta.format_utc_to_datatime(utc_str, tz_str or 'Europe/Berlin')
+        return dt.strftime('%H:%M') if dt else None
+
+    stopovers_out = []
+    if stopovers_raw:
+        origin_idx = d.get('originStopIndex')
+        dest_idx = d.get('destinationStopIndex')
+        origin_idx = int(origin_idx) if origin_idx is not None else None
+        dest_idx = int(dest_idx) if dest_idx is not None else None
+
+        origin_stopover_id = d.get('originStopoverId')
+        dest_stopover_id = d.get('destinationStopoverId')
+        origin_station_id = d.get('originId')
+        dest_station_id = d.get('destinationId')
+        dep_planned = d.get('departurePlanned')
+        arr_planned = d.get('arrivalPlanned')
+
+        if origin_idx is None:
+            if origin_stopover_id is not None:
+                for so in stopovers_raw:
+                    if so.get('stopoverId') == origin_stopover_id:
+                        origin_idx = int(so['stopIndex'])
+                        break
+            if origin_idx is None and origin_station_id is not None:
+                candidates = [so for so in stopovers_raw if so.get('stationId') == origin_station_id]
+                if dep_planned:
+                    exact = [so for so in candidates if so.get('departurePlanned') == dep_planned]
+                    if exact:
+                        candidates = exact
+                if candidates:
+                    origin_idx = int(candidates[0]['stopIndex'])
+
+        if dest_idx is None:
+            if dest_stopover_id is not None:
+                for so in stopovers_raw:
+                    if so.get('stopoverId') == dest_stopover_id:
+                        dest_idx = int(so['stopIndex'])
+                        break
+            if dest_idx is None and dest_station_id is not None:
+                candidates = [so for so in stopovers_raw if so.get('stationId') == dest_station_id]
+                if origin_idx is not None:
+                    after_origin = [so for so in candidates if int(so['stopIndex']) > origin_idx]
+                    if after_origin:
+                        candidates = after_origin
+                if arr_planned:
+                    exact = [so for so in candidates if so.get('arrivalPlanned') == arr_planned]
+                    if exact:
+                        candidates = exact
+                if candidates:
+                    dest_idx = int(candidates[0]['stopIndex'])
+
+        for so in stopovers_raw:
+            idx = int(so['stopIndex'])
+            if origin_idx is not None and dest_idx is not None:
+                if idx < origin_idx:
+                    segment = 'before'
+                elif idx == origin_idx:
+                    segment = 'origin'
+                elif idx < dest_idx:
+                    segment = 'between'
+                elif idx == dest_idx:
+                    segment = 'destination'
+                else:
+                    segment = 'after'
+            elif origin_idx is not None:
+                segment = 'before' if idx < origin_idx else ('origin' if idx == origin_idx else 'between')
+            elif dest_idx is not None:
+                segment = 'between' if idx < dest_idx else ('destination' if idx == dest_idx else 'after')
+            else:
+                segment = 'between'
+
+            tz_str = so.get('timezone') or 'Europe/Berlin'
+            stopovers_out.append({
+                'tripId': so.get('tripId'),
+                'stopIndex': idx,
+                'stopoverId': so.get('stopoverId'),
+                'stationId': so.get('stationId'),
+                'stopName': so.get('stopName') or f"Haltestelle #{so.get('stationId')}",
+                'city': so.get('city'),
+                'timezone': tz_str,
+                'latitude': so.get('latitude'),
+                'longitude': so.get('longitude'),
+                'segment': segment,
+                'arrivalPlanned': so.get('arrivalPlanned'),
+                'arrivalReal': so.get('arrivalReal'),
+                'arrivalDelay': so.get('arrivalDelay'),
+                'arrivalPlannedLocal': _fmt_local_hhmm(so.get('arrivalPlanned'), tz_str),
+                'arrivalRealLocal': _fmt_local_hhmm(so.get('arrivalReal'), tz_str),
+                'departurePlanned': so.get('departurePlanned'),
+                'departureReal': so.get('departureReal'),
+                'departureDelay': so.get('departureDelay'),
+                'departurePlannedLocal': _fmt_local_hhmm(so.get('departurePlanned'), tz_str),
+                'departureRealLocal': _fmt_local_hhmm(so.get('departureReal'), tz_str),
+                'arrivalPlatformPlanned': so.get('arrivalPlatformPlanned'),
+                'arrivalPlatformReal': so.get('arrivalPlatformReal'),
+                'departurePlatformPlanned': so.get('departurePlatformPlanned'),
+                'departurePlatformReal': so.get('departurePlatformReal'),
+                'platform': so.get('platform'),
+                'cancelled': bool(so.get('cancelled'))
+            })
+
     inter = []
     if d.get('interStops'):
         try:
@@ -2246,6 +2378,7 @@ def api_interactive_status_detail(status_id):
     return jsonify({
         'journey': d,
         'inter_stops': inter,
+        'stopovers': stopovers_out,
         'is_own_status': is_own_status,
         'logged_in_user': logged_user,
         'polyline_cached': polyline_cached
