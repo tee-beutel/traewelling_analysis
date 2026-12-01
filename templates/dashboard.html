@@ -640,6 +640,7 @@
         // Tom Select initialisieren und in einer Variable speichern
         let userSelect = new TomSelect("#user-select", {
             create: true,
+            maxOptions: null,
             plugins: ['remove_button'],
             placeholder: "User auswählen oder eintippen...",
             createFilter: function(input) { return input.trim().length > 0; }

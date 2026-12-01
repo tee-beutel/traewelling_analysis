@@ -10,8 +10,10 @@ import math
 import shutil
 import hashlib
 import urllib.parse
+from collections import OrderedDict
 from pathlib import Path
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from flask import Flask, request, session, redirect, url_for, render_template, send_from_directory, abort, jsonify, render_template_string, make_response
 import traewelling_analysis as ta
 
@@ -131,6 +133,45 @@ def is_admin_user(username):
         return False
     return username in get_admin_users()
 
+
+def get_suggested_users(conn, username):
+    """Gibt zulässige User-Vorschläge für Dropdowns zurück.
+    Normale Nutzer sehen ausschließlich ihre eigenen sozialen Kontakte (Followings, Vertraute, Follower).
+    Nur Admins sehen zusätzlich alle in der Datenbank vorhandenen Accounts."""
+    suggested = set()
+    if not username:
+        return []
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT followed_users, trusted_users, followers FROM user_login_data WHERE owner = ?",
+        (username,)
+    )
+    row = cursor.fetchone()
+    if row:
+        for item in row:
+            if item:
+                try:
+                    parsed = json.loads(item)
+                    if isinstance(parsed, list):
+                        for u in parsed:
+                            if u and str(u).strip():
+                                suggested.add(str(u).strip())
+                except Exception:
+                    pass
+
+    if is_admin_user(username):
+        cursor.execute("""
+            SELECT username FROM users WHERE username IS NOT NULL AND username != ''
+            UNION
+            SELECT DISTINCT username FROM journeys WHERE username IS NOT NULL AND username != ''
+        """)
+        for r in cursor.fetchall():
+            if r[0] and str(r[0]).strip():
+                suggested.add(str(r[0]).strip())
+
+    suggested.discard(username)
+    return sorted(suggested, key=lambda s: s.lower())
+
 def get_oauth_config():
     return (
         get_env_val('CLIENT_ID'),
@@ -158,6 +199,36 @@ def get_user_download_lock(username: str) -> threading.Lock:
         if username not in USER_DOWNLOAD_LOCKS:
             USER_DOWNLOAD_LOCKS[username] = threading.Lock()
         return USER_DOWNLOAD_LOCKS[username]
+
+# Serverseitiger In-Memory-LRU-Cache für komprimierte Google-Encoded-Polylines (Precision 5)
+_ENCODED_POLYLINE_CACHE: OrderedDict[int, list[str]] = OrderedDict()
+_ENCODED_POLYLINE_CACHE_LOCK = threading.Lock()
+_ENCODED_POLYLINE_CACHE_MAX = 50000
+
+MAP_USER_COLORS = [
+    '#4363d8', '#3cb44b', '#911eb4', '#42d4f4', '#f032e6',
+    '#469990', '#000075', '#9A6324', '#808000', '#800000',
+    '#aaffc3', '#ffd8b1', '#a9a9a9', '#e6194B', '#f58231',
+    '#ffe119', '#bfef45', '#fabed4', '#dcbeff', '#fffac8'
+]
+
+def _get_cached_encoded_polyline(status_id: int):
+    with _ENCODED_POLYLINE_CACHE_LOCK:
+        val = _ENCODED_POLYLINE_CACHE.get(status_id)
+        if val is not None:
+            _ENCODED_POLYLINE_CACHE.move_to_end(status_id)
+        return val
+
+def _set_cached_encoded_polyline(status_id: int, encoded_lines: list[str]) -> None:
+    with _ENCODED_POLYLINE_CACHE_LOCK:
+        _ENCODED_POLYLINE_CACHE[status_id] = encoded_lines
+        _ENCODED_POLYLINE_CACHE.move_to_end(status_id)
+        while len(_ENCODED_POLYLINE_CACHE) > _ENCODED_POLYLINE_CACHE_MAX:
+            _ENCODED_POLYLINE_CACHE.popitem(last=False)
+
+def _evict_cached_encoded_polyline(status_id: int) -> None:
+    with _ENCODED_POLYLINE_CACHE_LOCK:
+        _ENCODED_POLYLINE_CACHE.pop(status_id, None)
 
 StopTaskException = ta.StopTaskException
 
@@ -768,21 +839,8 @@ def dashboard():
     cleanup_old_files()
     
     conn = ta.init_db()
-    cursor = conn.cursor()
-    
-    cursor.execute("SELECT followed_users, trusted_users, followers FROM user_login_data WHERE owner = ?", (username,))
-    row = cursor.fetchone()
-    
-    available_users = set()
-    if row:
-        for item in row:
-            if item:
-                try:
-                    parsed = json.loads(item)
-                    if isinstance(parsed, list):
-                        available_users.update(parsed)
-                except Exception:
-                    pass
+    available_users = get_suggested_users(conn, username)
+    conn.close()
     
     user_files = {}
     
@@ -826,7 +884,7 @@ def dashboard():
         'dashboard.html', 
         username=username, 
         files=sorted_user_files, 
-        available_users=sorted(list(available_users))
+        available_users=available_users
     )
 
 @app.route('/start_generation', methods=['POST'])
@@ -1571,6 +1629,7 @@ def debug_reload_status():
         return jsonify({'error': 'Kein Träwelling-Token für deinen Account vorhanden.'}), 401
 
     success, diffs = ta.reload_single_status(conn, api_token, status_id)
+    _evict_cached_encoded_polyline(status_id)
     conn.close()
 
     col_labels = {
@@ -1643,37 +1702,38 @@ def interactive_page():
     username = session['username']
 
     conn = ta.init_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT followed_users, trusted_users, followers FROM user_login_data WHERE owner = ?", (username,))
-    row = cursor.fetchone()
-
-    available_users = set()
-    if row:
-        for item in row:
-            if item:
-                try:
-                    parsed = json.loads(item)
-                    if isinstance(parsed, list):
-                        available_users.update(parsed)
-                except Exception:
-                    pass
-    cursor.execute("SELECT username FROM users WHERE username IS NOT NULL")
-    for r in cursor.fetchall():
-        if r[0]:
-            available_users.add(r[0])
-
+    available_users = get_suggested_users(conn, username)
     current_settings = ta.get_user_excel_settings(conn, username)
     conn.close()
+
+    now = datetime.now()
+    cur_year = now.year
+    prev_year = cur_year - 1
+    german_months = [
+        'Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
+        'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'
+    ]
+    cur_month_name = german_months[now.month - 1]
+    prev_month_idx = 11 if now.month == 1 else now.month - 2
+    prev_month_name = german_months[prev_month_idx]
+
+    quick_dates = {
+        'cur_year': cur_year,
+        'prev_year': prev_year,
+        'cur_month_name': cur_month_name,
+        'prev_month_name': prev_month_name,
+    }
 
     return render_template(
         'interactive.html',
         username=username,
-        available_users=sorted(list(available_users)),
+        available_users=available_users,
         current_settings=current_settings,
         available_group_cols=ta.AVAILABLE_GROUP_COLUMNS,
         available_temporal=ta.AVAILABLE_TEMPORAL_TYPES,
         available_geo=ta.AVAILABLE_GEO_COLUMNS,
-        sheet_metrics_schema=ta.SHEET_METRICS_SCHEMA
+        sheet_metrics_schema=ta.SHEET_METRICS_SCHEMA,
+        quick_dates=quick_dates
     )
 
 
@@ -1779,14 +1839,14 @@ def api_interactive_query():
 
         stype = sheet_cfg.get('type', 'grouped')
         use_index = bool(sheet_cfg.get('index', stype in ('stops', 'stops_via', 'geo')))
-        target_user = users[0] if users else creator
+        target_user = users if len(users) > 1 else (users[0] if users else creator)
         kwargs = dict(conn=conn, username=target_user, start_date=start_date, end_date=end_date)
 
         group_args = []
         group_labels = []
 
-        with ta.interactive_filter_context(conn, users if mode == 'shared' else [target_user], start_date, end_date, filters):
-            summary = _compute_filtered_summary(conn, users if mode == 'shared' else [target_user], start_date, end_date)
+        with ta.interactive_filter_context(conn, users, start_date, end_date, filters):
+            summary = _compute_filtered_summary(conn, users, start_date, end_date)
             df = None
 
             if stype == 'meta':
@@ -1817,7 +1877,7 @@ def api_interactive_query():
             elif stype == 'temporal':
                 g_type = sheet_cfg.get('grouping_type', 'time_of_day')
                 t_base = ta.get_temporal_base_dataframe(**kwargs, create_picture=False)
-                df = ta.create_temporal_stats_dataframe(t_base, grouping_type=g_type, username=target_user)
+                df = ta.create_temporal_stats_dataframe(t_base, grouping_type=g_type, username=target_user if isinstance(target_user, str) else '_'.join(target_user))
             elif stype == 'geo':
                 g_col = sheet_cfg.get('geo_column', 'countryName')
                 df = ta.create_geo_dataframe(conn, target_user, g_col, start_date, end_date)
@@ -2126,10 +2186,10 @@ def api_interactive_visual():
                 filename = ta.create_timeline(conn, usernames=users, start_date=start_date, end_date=end_date, creator_username=creator)
             elif vtype == 'ganglinie':
                 folder = 'gang_linien'
-                filename = ta.create_ganglinie_plot(username=users[0], grouping_type=g_type, conn=conn, start_date=start_date, end_date=end_date, creator_username=creator)
+                filename = ta.create_ganglinie_plot(username=users if len(users) > 1 else users[0], grouping_type=g_type, conn=conn, start_date=start_date, end_date=end_date, creator_username=creator)
             elif vtype == 'delay_plot':
                 folder = 'verspaetungs_plots'
-                files = ta.create_verspaetungs_verteilungen_plot(users[0], conn=conn, start_date=start_date, end_date=end_date, creator_username=creator)
+                files = ta.create_verspaetungs_verteilungen_plot(users, conn=conn, start_date=start_date, end_date=end_date, creator_username=creator, combined=True)
                 filename = files[0] if files else None
 
         if not filename or not folder:
@@ -2156,16 +2216,22 @@ def api_interactive_status_detail(status_id):
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
     cur.execute("""
-        SELECT j.*, o.stopName as originName, d.stopName as destName
+        SELECT j.*,
+               o.stopName AS originName, o.latitude AS originLat, o.longitude AS originLon,
+               d.stopName AS destName, d.latitude AS destLat, d.longitude AS destLon
         FROM journeys j
         LEFT JOIN stops o ON j.originId = o.id
         LEFT JOIN stops d ON j.destinationId = d.id
         WHERE j.statusId = ?
     """, (status_id,))
     row = cur.fetchone()
-    conn.close()
     if not row:
+        conn.close()
         return jsonify({'error': 'Fahrt nicht in Datenbank gefunden.'}), 404
+    cur.execute("SELECT 1 FROM polylines WHERE statusId = ?", (status_id,))
+    polyline_cached = cur.fetchone() is not None
+    conn.close()
+
     d = dict(row)
     inter = []
     if d.get('interStops'):
@@ -2181,8 +2247,489 @@ def api_interactive_status_detail(status_id):
         'journey': d,
         'inter_stops': inter,
         'is_own_status': is_own_status,
-        'logged_in_user': logged_user
+        'logged_in_user': logged_user,
+        'polyline_cached': polyline_cached
     })
+
+
+@app.route('/api/interactive/status_polyline/<int:status_id>')
+def api_interactive_status_polyline(status_id):
+    if 'username' not in session:
+        return jsonify({'error': 'Nicht eingeloggt'}), 401
+    username = session['username']
+    conn = ta.init_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT geometry FROM polylines WHERE statusId = ?", (status_id,))
+        row = cur.fetchone()
+        downloaded_now = False
+        geom_str = row[0] if row else None
+
+        if row is None:
+            with ta.user_auth_context_from_db(conn, username):
+                api_token = ta.get_valid_access_token(conn, username)
+                if api_token:
+                    fetched = ta.fetch_polylines(conn, api_token, [status_id])
+                    downloaded_now = True
+                    geom_str = fetched.get(status_id)
+                    if geom_str is None:
+                        cur.execute("SELECT geometry FROM polylines WHERE statusId = ?", (status_id,))
+                        row2 = cur.fetchone()
+                        geom_str = row2[0] if row2 else ""
+
+        if geom_str:
+            try:
+                geom = json.loads(geom_str)
+                if isinstance(geom, dict) and geom.get('type') in ('LineString', 'MultiLineString') and geom.get('coordinates'):
+                    _set_cached_encoded_polyline(status_id, ta.encode_geojson_geometry(geom))
+                    return jsonify({
+                        'has_polyline': True,
+                        'geometry': geom,
+                        'downloaded_now': downloaded_now
+                    })
+            except Exception:
+                pass
+
+        return jsonify({
+            'has_polyline': False,
+            'geometry': None,
+            'downloaded_now': downloaded_now
+        })
+    except Exception as e:
+        ta.log_error(username=username, error=e, context=f"api_interactive_status_polyline ({status_id})")
+        return jsonify({'error': str(e), 'has_polyline': False, 'geometry': None, 'downloaded_now': False}), 500
+    finally:
+        conn.close()
+
+
+def _normalize_route_color(val) -> str:
+    if not val:
+        return ''
+    s = str(val).strip()
+    if not s or s.lower() == 'none':
+        return ''
+    if not s.startswith('#'):
+        s = '#' + s
+    return s
+
+
+@app.route('/api/interactive/map/polyline_meta', methods=['POST'])
+def api_interactive_map_polyline_meta():
+    if 'username' not in session:
+        return jsonify({'error': 'Nicht eingeloggt'}), 401
+    creator = session['username']
+    payload = request.get_json(silent=True) or {}
+
+    users = [str(u).strip() for u in (payload.get('users') or [creator]) if str(u).strip()]
+    if not users:
+        users = [creator]
+    start_date = (payload.get('start_date') or '').strip()
+    end_date = (payload.get('end_date') or '').strip()
+    filters = payload.get('filters') or []
+
+    conn = ta.init_db()
+    try:
+        with ta.user_auth_context_from_db(conn, creator):
+            with ta.interactive_filter_context(conn, users, start_date, end_date, filters):
+                summary = _compute_filtered_summary(conn, users, start_date, end_date)
+
+                is_single_user = len(users) == 1
+                user_colors = {
+                    u: ('#4363d8' if is_single_user else MAP_USER_COLORS[i % len(MAP_USER_COLORS)])
+                    for i, u in enumerate(users)
+                }
+
+                placeholders = ','.join(['?'] * len(users))
+                params = list(users)
+                d_sql = ""
+                if start_date:
+                    d_sql += " AND j.arrivalFinal > ?"
+                    params.append(start_date)
+                if end_date:
+                    e_str = end_date + 'T23:59:59' if len(end_date) == 10 else end_date
+                    d_sql += " AND j.departureFinal < ?"
+                    params.append(e_str)
+
+                vis_sql_j = ta.get_shared_visibility_query('j')
+                cur = conn.cursor()
+                cur.execute(f"""
+                    SELECT j.statusId, j.username, j.lineName, j.routeColor, j.category,
+                           j.operatorName, j.distance, o.stopName, d.stopName, j.departureFinal,
+                           CASE WHEN p.statusId IS NULL THEN 1 ELSE 0 END AS missing_geom,
+                           CASE WHEN p.geometry IS NOT NULL AND p.geometry != '' THEN 1 ELSE 0 END AS has_geom
+                    FROM journeys j
+                    LEFT JOIN stops o ON j.originId = o.id
+                    LEFT JOIN stops d ON j.destinationId = d.id
+                    LEFT JOIN polylines p ON j.statusId = p.statusId
+                    WHERE j.username IN ({placeholders}) {d_sql} {vis_sql_j} AND j.distance > 0
+                    ORDER BY j.departureFinal DESC
+                """, params)
+
+                trips = []
+                missing_db_ids = []
+                for row in cur.fetchall():
+                    sid = row[0]
+                    missing_geom = row[10]
+                    has_geom = row[11]
+                    if missing_geom:
+                        missing_db_ids.append(sid)
+                    trips.append({
+                        'id': sid,
+                        'u': row[1] or '',
+                        'l': row[2] or 'Unbekannt',
+                        'rc': _normalize_route_color(row[3]),
+                        'cat': row[4] or 'Unbekannt',
+                        'op': row[5] or 'Unbekannt',
+                        'dist': round((row[6] or 0) / 1000.0, 2),
+                        'o': row[7] or '',
+                        'd': row[8] or '',
+                        'dep': row[9] or '',
+                        'hg': bool(has_geom)
+                    })
+
+        return jsonify({
+            'summary': summary,
+            'user_colors': user_colors,
+            'is_single_user': is_single_user,
+            'trips': trips,
+            'missing_db_ids': missing_db_ids
+        })
+    except Exception as e:
+        ta.log_error(username=creator, error=e, context="api_interactive_map_polyline_meta")
+        return jsonify({'error': str(e)}), 500
+    finally:
+        conn.close()
+
+
+@app.route('/api/interactive/map/polyline_geoms', methods=['POST'])
+def api_interactive_map_polyline_geoms():
+    if 'username' not in session:
+        return jsonify({'error': 'Nicht eingeloggt'}), 401
+    creator = session['username']
+    payload = request.get_json(silent=True) or {}
+    raw_ids = payload.get('status_ids') or []
+
+    req_ids = []
+    seen = set()
+    for x in raw_ids:
+        try:
+            sid = int(x)
+            if sid not in seen:
+                seen.add(sid)
+                req_ids.append(sid)
+        except (TypeError, ValueError):
+            continue
+
+    if not req_ids:
+        return jsonify({'geoms': {}})
+
+    geoms_out = {}
+    uncached = []
+    for sid in req_ids:
+        cached = _get_cached_encoded_polyline(sid)
+        if cached is not None:
+            geoms_out[str(sid)] = cached
+        else:
+            uncached.append(sid)
+
+    if not uncached:
+        return jsonify({'geoms': geoms_out})
+
+    conn = ta.init_db()
+    try:
+        cur = conn.cursor()
+        db_geoms = {}
+        chunk_size = 900
+        for i in range(0, len(uncached), chunk_size):
+            chunk = uncached[i:i + chunk_size]
+            placeholders = ','.join(['?'] * len(chunk))
+            cur.execute(f"SELECT statusId, geometry FROM polylines WHERE statusId IN ({placeholders})", chunk)
+            for sid, geom_str in cur.fetchall():
+                db_geoms[int(sid)] = geom_str
+
+        missing_in_db = [sid for sid in uncached if sid not in db_geoms]
+        if missing_in_db:
+            with ta.user_auth_context_from_db(conn, creator):
+                api_token = ta.get_valid_access_token(conn, creator)
+                if api_token:
+                    fetched = ta.fetch_polylines(conn, api_token, missing_in_db)
+                    for sid in missing_in_db:
+                        db_geoms[sid] = fetched.get(sid, "")
+
+        for sid in uncached:
+            geom_str = db_geoms.get(sid, "")
+            encoded = ta.encode_geojson_geometry(geom_str) if geom_str else []
+            if sid in db_geoms:
+                _set_cached_encoded_polyline(sid, encoded)
+            geoms_out[str(sid)] = encoded
+
+        return jsonify({'geoms': geoms_out})
+    except Exception as e:
+        ta.log_error(username=creator, error=e, context="api_interactive_map_polyline_geoms")
+        return jsonify({'error': str(e)}), 500
+    finally:
+        conn.close()
+
+
+@app.route('/api/interactive/map/stops_data', methods=['POST'])
+def api_interactive_map_stops_data():
+    if 'username' not in session:
+        return jsonify({'error': 'Nicht eingeloggt'}), 401
+    creator = session['username']
+    payload = request.get_json(silent=True) or {}
+
+    users = [str(u).strip() for u in (payload.get('users') or [creator]) if str(u).strip()]
+    if not users:
+        users = [creator]
+    start_date = (payload.get('start_date') or '').strip()
+    end_date = (payload.get('end_date') or '').strip()
+    filters = payload.get('filters') or []
+
+    conn = ta.init_db()
+    try:
+        with ta.user_auth_context_from_db(conn, creator):
+            with ta.interactive_filter_context(conn, users, start_date, end_date, filters):
+                summary = _compute_filtered_summary(conn, users, start_date, end_date)
+
+                is_single_user = len(users) == 1
+                user_colors = {
+                    u: ('#4363d8' if is_single_user else MAP_USER_COLORS[i % len(MAP_USER_COLORS)])
+                    for i, u in enumerate(users)
+                }
+
+                placeholders = ','.join(['?'] * len(users))
+                base_params = list(users)
+                d_sql = ""
+                if start_date:
+                    d_sql += " AND arrivalFinal > ?"
+                    base_params.append(start_date)
+                if end_date:
+                    e_str = end_date + 'T23:59:59' if len(end_date) == 10 else end_date
+                    d_sql += " AND departureFinal < ?"
+                    base_params.append(e_str)
+
+                vis_sql = ta.get_shared_visibility_query()
+                stop_clause = getattr(ta._INTERACTIVE_FILTER_CTX, 'stop_clause', '')
+                stop_params = list(getattr(ta._INTERACTIVE_FILTER_CTX, 'stop_params', []))
+
+                query = f"""
+                    WITH visits AS (
+                        SELECT username, originId AS stopId, departurePlanned AS visitTime
+                        FROM journeys
+                        WHERE username IN ({placeholders}) {d_sql} {vis_sql}
+                        UNION ALL
+                        SELECT username, destinationId AS stopId, arrivalPlanned AS visitTime
+                        FROM journeys
+                        WHERE username IN ({placeholders}) {d_sql} {vis_sql}
+                    )
+                    SELECT v.stopId, s.stopName, s.latitude, s.longitude, s.timezone,
+                           v.username, COUNT(*) AS cnt, MAX(v.visitTime) AS last_visit
+                    FROM visits v
+                    JOIN stops s ON v.stopId = s.id
+                    WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL {stop_clause}
+                    GROUP BY v.stopId, v.username
+                """
+                cur = conn.cursor()
+                cur.execute(query, base_params + base_params + stop_params)
+                rows = cur.fetchall()
+
+        stops_agg = {}
+        user_stats = {}
+
+        for s_id, s_name, lat_raw, lon_raw, tz_raw, u, cnt, last_visit in rows:
+            if lat_raw is None or lon_raw is None:
+                continue
+            try:
+                lat = float(lat_raw)
+                lon = float(lon_raw)
+            except (TypeError, ValueError):
+                continue
+            if lat == 0.0 and lon == 0.0:
+                continue
+
+            if s_id not in stops_agg:
+                stops_agg[s_id] = {
+                    'id': s_id,
+                    'name': s_name or f'Stop #{s_id}',
+                    'lat': lat,
+                    'lon': lon,
+                    'tz': tz_raw or 'Europe/Berlin',
+                    'users': {}
+                }
+            stops_agg[s_id]['users'][u] = (int(cnt), last_visit)
+
+            if u not in user_stats:
+                user_stats[u] = {
+                    'hubId': None,
+                    'hubLat': None,
+                    'hubLon': None,
+                    'maxVisits': 0,
+                    'uniqueStops': 0,
+                    'totalVisits': 0,
+                    'actionRadius': 0.0,
+                    'minLat': 999.0, 'maxLat': -999.0,
+                    'minLon': 999.0, 'maxLon': -999.0,
+                    'minLatId': None, 'maxLatId': None,
+                    'minLonId': None, 'maxLonId': None,
+                    'maxDistId': None, 'maxDistVal': 0,
+                    '_visits_by_stop': {}
+                }
+            st = user_stats[u]
+            cnt_i = int(cnt)
+            st['uniqueStops'] += 1
+            st['totalVisits'] += cnt_i
+            st['_visits_by_stop'][s_id] = cnt_i
+            if cnt_i > st['maxVisits']:
+                st['maxVisits'] = cnt_i
+                st['hubId'] = s_id
+            if lat < st['minLat']:
+                st['minLat'] = lat
+                st['minLatId'] = s_id
+            if lat > st['maxLat']:
+                st['maxLat'] = lat
+                st['maxLatId'] = s_id
+            if lon < st['minLon']:
+                st['minLon'] = lon
+                st['minLonId'] = s_id
+            if lon > st['maxLon']:
+                st['maxLon'] = lon
+                st['maxLonId'] = s_id
+
+        # Aktionsradius & weiteste Entfernung je User berechnen
+        for u, st in user_stats.items():
+            hub_id = st['hubId']
+            if hub_id is not None and hub_id in stops_agg:
+                h_stop = stops_agg[hub_id]
+                st['hubLat'] = h_stop['lat']
+                st['hubLon'] = h_stop['lon']
+                rel_sum = 0.0
+                tot_for_radius = 0
+                for sid, v_cnt in st['_visits_by_stop'].items():
+                    if sid == hub_id:
+                        continue
+                    s_info = stops_agg[sid]
+                    d_m = ta.calculate_haversine(h_stop['lat'], h_stop['lon'], s_info['lat'], s_info['lon'])
+                    rel_sum += v_cnt * math.sqrt(d_m) / 1000.0
+                    tot_for_radius += v_cnt
+                    if d_m > st['maxDistVal']:
+                        st['maxDistVal'] = d_m
+                        st['maxDistId'] = sid
+                if tot_for_radius > 0:
+                    r = rel_sum / tot_for_radius
+                    st['actionRadius'] = round((r * r) * 1000000.0, 2)
+
+        tz_cache = {}
+        def _fmt_last_visit(iso_str, tz_name):
+            if not iso_str:
+                return 'Unbekannt'
+            try:
+                if tz_name not in tz_cache:
+                    try:
+                        tz_cache[tz_name] = ZoneInfo(tz_name)
+                    except Exception:
+                        tz_cache[tz_name] = ZoneInfo('Europe/Berlin')
+                dt = datetime.fromisoformat(str(iso_str).replace('Z', '+00:00')).astimezone(tz_cache[tz_name])
+                return dt.strftime('%d.%m.%Y, %H:%M Uhr')
+            except Exception:
+                return str(iso_str)[:16].replace('T', ' ') + ' Uhr'
+
+        stops_out = []
+        for s_id, s_data in stops_agg.items():
+            total_visits = 0
+            total_hub_val = 0.0
+            is_hub_any = False
+            u_entries = []
+
+            for u, (cnt_i, l_vis) in s_data['users'].items():
+                st = user_stats[u]
+                total_visits += cnt_i
+                if st['hubId'] == s_id:
+                    is_hub_any = True
+                    hd_val = None
+                    hd_str = '∞'
+                elif st['hubLat'] is not None and st['hubLon'] is not None:
+                    d_m = ta.calculate_haversine(s_data['lat'], s_data['lon'], st['hubLat'], st['hubLon'])
+                    hv = cnt_i * math.sqrt(d_m) / 1000.0
+                    total_hub_val += hv
+                    hd_val = round(hv, 3)
+                    hd_str = f"{hv:.3f}"
+                else:
+                    hd_val = 0.0
+                    hd_str = "0.000"
+
+                extrema = []
+                if st['maxLatId'] == s_id:
+                    extrema.append("Nördlichste")
+                if st['minLatId'] == s_id:
+                    extrema.append("Südlichste")
+                if st['maxLonId'] == s_id:
+                    extrema.append("Östlichste")
+                if st['minLonId'] == s_id:
+                    extrema.append("Westlichste")
+                ext_parts = []
+                if extrema:
+                    ext_parts.append("/".join(extrema) + " Hst.")
+                if st['hubId'] == s_id:
+                    ext_parts.append("Haupthaltestelle")
+                if st['maxDistId'] == s_id:
+                    ext_parts.append(f"Weiteste Entfernung ({st['maxDistVal'] / 1000.0:.1f} km)")
+
+                u_entries.append({
+                    'u': u,
+                    'v': cnt_i,
+                    'hd': hd_val,
+                    'hdStr': hd_str,
+                    'lv': _fmt_last_visit(l_vis, s_data['tz']),
+                    'ext': " | ".join(ext_parts)
+                })
+
+            u_entries.sort(key=lambda x: x['v'], reverse=True)
+            stops_out.append({
+                'id': s_id,
+                'name': s_data['name'],
+                'lat': round(s_data['lat'], 6),
+                'lon': round(s_data['lon'], 6),
+                'totalVisits': total_visits,
+                'totalHubVal': round(total_hub_val, 3),
+                'isHub': is_hub_any,
+                'users': u_entries
+            })
+
+        user_stats_out = {}
+        for u, st in user_stats.items():
+            user_stats_out[u] = {
+                'hubId': st['hubId'],
+                'hubLat': st['hubLat'],
+                'hubLon': st['hubLon'],
+                'actionRadius': st['actionRadius'],
+                'uniqueStops': st['uniqueStops'],
+                'totalVisits': st['totalVisits'],
+                'bounds': {
+                    'minLat': st['minLat'], 'maxLat': st['maxLat'],
+                    'minLon': st['minLon'], 'maxLon': st['maxLon']
+                } if st['minLat'] <= 90 and st['maxLat'] >= -90 else None,
+                'extremaIds': {
+                    'north': st['maxLatId'],
+                    'south': st['minLatId'],
+                    'east': st['maxLonId'],
+                    'west': st['minLonId']
+                },
+                'maxDistId': st['maxDistId'],
+                'maxDistVal': st['maxDistVal']
+            }
+
+        return jsonify({
+            'summary': summary,
+            'user_colors': user_colors,
+            'is_single_user': is_single_user,
+            'user_stats': user_stats_out,
+            'stops': stops_out
+        })
+    except Exception as e:
+        ta.log_error(username=creator, error=e, context="api_interactive_map_stops_data")
+        return jsonify({'error': str(e)}), 500
+    finally:
+        conn.close()
 
 
 @app.route('/api/interactive/export_table', methods=['POST'])
@@ -2206,7 +2753,8 @@ def api_interactive_export_table():
                     fname = ta.create_shared_excel_file(conn, usernames=users, start_date=start_date, end_date=end_date, custom_settings={'shared_sheets': [sheet_cfg]}, creator_username=creator)
                     folder = 'shared'
                 else:
-                    fname = ta.create_user_excel_file(conn, username=users[0], start_date=start_date, end_date=end_date, create_picture=False, custom_settings={'user_sheets': [sheet_cfg]}, creator_username=creator)
+                    target_user = users if len(users) > 1 else (users[0] if users else creator)
+                    fname = ta.create_user_excel_file(conn, username=target_user, start_date=start_date, end_date=end_date, create_picture=False, custom_settings={'user_sheets': [sheet_cfg]}, creator_username=creator)
                     folder = 'user'
         return jsonify({'download_url': f"/files/download/{folder}/{fname}"})
     except Exception as e:
@@ -2227,24 +2775,8 @@ def ai_page():
     username = session['username']
 
     conn = ta.init_db()
+    available_users = get_suggested_users(conn, username)
     cursor = conn.cursor()
-    cursor.execute("SELECT followed_users, trusted_users, followers FROM user_login_data WHERE owner = ?", (username,))
-    row = cursor.fetchone()
-
-    available_users = set()
-    if row:
-        for item in row:
-            if item:
-                try:
-                    parsed = json.loads(item)
-                    if isinstance(parsed, list):
-                        available_users.update(parsed)
-                except Exception:
-                    pass
-    cursor.execute("SELECT username FROM users WHERE username IS NOT NULL")
-    for r in cursor.fetchall():
-        if r[0]:
-            available_users.add(r[0])
     cursor.execute("SELECT gemini_api_key FROM user_login_data WHERE owner = ?", (username,))
     byok_row = cursor.fetchone()
     has_byok = bool(byok_row and byok_row[0] and str(byok_row[0]).strip())
@@ -2258,7 +2790,7 @@ def ai_page():
     return render_template(
         'ai.html',
         username=username,
-        available_users=sorted(list(available_users)),
+        available_users=available_users,
         has_gemini_key=has_gemini_key,
         has_byok=has_byok,
         is_admin=is_admin,

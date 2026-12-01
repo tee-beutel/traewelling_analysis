@@ -544,11 +544,21 @@
         // Footer
         const likesSpan = document.getElementById('syncReaderLikes');
         if (likesSpan) {
-            if (s.likes && s.likes > 0) {
-                likesSpan.style.display = 'inline';
-                likesSpan.textContent = `❤️ ${s.likes}`;
+            const likeCount = Number(s.likes) || 0;
+            const isLiked = Boolean(s.liked);
+            if (likeCount > 0 || isLiked) {
+                const heartSvg = isLiked
+                    ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="#cf222e" stroke="#cf222e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align: middle;"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>'
+                    : '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#cf222e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align: middle;"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>';
+                likesSpan.style.display = 'inline-flex';
+                likesSpan.style.alignItems = 'center';
+                likesSpan.style.gap = '4px';
+                likesSpan.style.color = isLiked ? '#cf222e' : '#57606a';
+                likesSpan.title = isLiked ? 'Von dir geliked' : 'Noch nicht von dir geliked';
+                likesSpan.innerHTML = `${heartSvg}<span>${likeCount}</span>`;
             } else {
                 likesSpan.style.display = 'none';
+                likesSpan.innerHTML = '';
             }
         }
 

@@ -1184,6 +1184,8 @@ def get_shared_visibility_query(table_prefix: str = "") -> str:
     base_vis = f" AND ({auth_cond} OR ({prefix}username IN ({trusted_list}) AND {prefix}visibility IN (0, 4, 2, 5)) OR ({prefix}username IN ({followed_list}) AND {prefix}visibility IN (0, 4, 2)) OR ({prefix}visibility IN (0, 4)))"
     extra_sql = getattr(_INTERACTIVE_FILTER_CTX, 'sql_clause', '')
     if extra_sql:
+        if prefix:
+            extra_sql = re.sub(r'(?<!\.)\bstatusId\b', f'{prefix}statusId', extra_sql)
         base_vis += extra_sql
     return base_vis
 
@@ -1335,6 +1337,7 @@ def fetch_statuses_from_user(api_token, username, already_downloaded: pd.DataFra
 
     current_user_data = []
     number = 1
+    rem_val = 60
     url = f'https://traewelling.de/api/v1/user/{username}/statuses'
     
     msg = f"[API] Hole Statusse für {username}..."
@@ -1344,6 +1347,13 @@ def fetch_statuses_from_user(api_token, username, already_downloaded: pd.DataFra
     while url is not None:
         try:
             travel_response, api_token = traewelling_api_get(url, api_token, username=username)
+            rem_hdr = travel_response.headers.get('x-ratelimit-remaining')
+            set_remaining(rem_hdr)
+            if rem_hdr is not None:
+                try:
+                    rem_val = int(rem_hdr)
+                except ValueError:
+                    rem_val = 60
             travel_response.raise_for_status()
             travel_json = travel_response.json()
             travel_data = travel_json.get('data', [])
@@ -1392,7 +1402,9 @@ def fetch_statuses_from_user(api_token, username, already_downloaded: pd.DataFra
                             'departure': dep_final or data.get('createdAt') or '',
                             'arrival': arr_final or '',
                             'arrivalDelay': arrival_delay,
-                            'likes': data.get('likes') or 0
+                            'likes': data.get('likes') or 0,
+                            'liked': bool(data.get('liked', False)),
+                            'isLikable': bool(data.get('isLikable', False))
                         })
                 if snippets:
                     try:
@@ -1402,14 +1414,6 @@ def fetch_statuses_from_user(api_token, username, already_downloaded: pd.DataFra
 
             if set(current_ids) & already_ids:
                 url = None
-
-            rem_hdr = travel_response.headers.get('x-ratelimit-remaining')
-            set_remaining(rem_hdr)
-            rem_val = 60
-            try:
-                rem_val = int(rem_hdr)
-            except Exception:
-                rem_val = 60
 
             counter_msg = f'   📥 Statusse werden geladen: Seite {number} (Bisher {len(current_user_data)} geladen, Limit: {get_remaining()})'
             print(counter_msg)
@@ -2340,33 +2344,60 @@ def format_utc_to_datatime(utc: str, tz: str) -> datetime | None:
         return None
 
 
-def params_and_date_query(username: str, start_date: str = '', end_date: str = '', table_prefix: str = "") -> tuple:
+def params_and_date_query(username: str | list[str] | tuple[str, ...], start_date: str = '', end_date: str = '', table_prefix: str = "") -> tuple:
     prefix = f"{table_prefix}." if table_prefix else ""
-    date_query = f"WHERE {prefix}username = ?"
-    params = [username]
-    
-    if start_date:
-        date_query += f" AND {prefix}arrivalFinal > ?"
-        params.append(start_date)
-    if end_date:
-        date_query += f" AND {prefix}departureFinal < ?"
-        if len(end_date) == 10:
-            end_date += 'T23:59:59'
-        params.append(end_date)
+    if isinstance(username, (list, tuple, set)):
+        user_list = [u for u in username if u]
+    elif username:
+        user_list = [username]
+    else:
+        user_list = []
+
+    if len(user_list) <= 1:
+        single_user = user_list[0] if user_list else ""
+        date_query = f"WHERE {prefix}username = ?"
+        params = [single_user]
         
-    date_query += get_visibility_clause(username, table_prefix)
-    extra_sql = getattr(_INTERACTIVE_FILTER_CTX, 'sql_clause', '')
-    if extra_sql:
-        date_query += extra_sql
-    return params, date_query
+        if start_date:
+            date_query += f" AND {prefix}arrivalFinal > ?"
+            params.append(start_date)
+        if end_date:
+            date_query += f" AND {prefix}departureFinal < ?"
+            if len(end_date) == 10:
+                end_date += 'T23:59:59'
+            params.append(end_date)
+            
+        date_query += get_visibility_clause(single_user, table_prefix)
+        extra_sql = getattr(_INTERACTIVE_FILTER_CTX, 'sql_clause', '')
+        if extra_sql:
+            date_query += extra_sql
+        return params, date_query
+    else:
+        placeholders = ','.join(['?'] * len(user_list))
+        date_query = f"WHERE {prefix}username IN ({placeholders})"
+        params = list(user_list)
+        
+        if start_date:
+            date_query += f" AND {prefix}arrivalFinal > ?"
+            params.append(start_date)
+        if end_date:
+            date_query += f" AND {prefix}departureFinal < ?"
+            if len(end_date) == 10:
+                end_date += 'T23:59:59'
+            params.append(end_date)
+            
+        date_query += get_shared_visibility_query(table_prefix)
+        return params, date_query
 
 
-def create_journeys_dataframe(conn: sqlite3.Connection, username: str, start_date: str = '',
+def create_journeys_dataframe(conn: sqlite3.Connection, username: str | list[str] | tuple[str, ...], start_date: str = '',
                               end_date: str = '') -> pd.DataFrame:
     params, date_query = params_and_date_query(username, start_date, end_date, "j")
+    is_multi = isinstance(username, (list, tuple, set)) and len([u for u in username if u]) > 1
+    user_col = "j.username AS 'User',\n        " if is_multi else ""
     query = f"""
     select 
-        j.lineName AS 'Linie',
+        {user_col}j.lineName AS 'Linie',
         j.category AS 'Kategorie',
         j.journeyNumber AS 'Fahrtnummer',
         j.operatorName AS 'Betreiber',
@@ -2426,9 +2457,40 @@ def create_journeys_dataframe(conn: sqlite3.Connection, username: str, start_dat
     return df
 
 
-def create_user_meta_dataframe(conn: sqlite3.Connection, username: str) -> pd.DataFrame:
+def create_user_meta_dataframe(conn: sqlite3.Connection, username: str | list[str] | tuple[str, ...]) -> pd.DataFrame:
     cursor = conn.cursor()
-    cursor.execute("SELECT lastUpdated, displayname, profilepicture, mastodonUrl, bio, totalDistance, totalDuration FROM users WHERE username = ?", (username,))
+    if isinstance(username, (list, tuple, set)):
+        user_list = [u for u in username if u]
+    elif username:
+        user_list = [username]
+    else:
+        user_list = []
+
+    if len(user_list) > 1:
+        placeholders = ','.join(['?'] * len(user_list))
+        cursor.execute(f"SELECT MAX(lastUpdated), GROUP_CONCAT(displayname, ', '), SUM(totalDistance), SUM(totalDuration) FROM users WHERE username IN ({placeholders})", user_list)
+        row = cursor.fetchone()
+        if row:
+            lastUpdated, displayname, totalDist, totalDur = row
+            totalDur = totalDur or 0
+            totalDist = totalDist or 0
+            return pd.DataFrame({
+                "Label": ["Datenstand", "Anzeigename", "Profilbild", "Mastodonlink", "Bio", "Gesamtdistanz", "Gesamtzeit", "Programmversion"],
+                "Wert": [
+                    lastUpdated or "N/A",
+                    displayname or ", ".join(user_list),
+                    'N/A',
+                    'N/A',
+                    f'Gemeinsame Auswertung für {len(user_list)} Nutzer',
+                    f"{(totalDist / 1000):.2f} km" if totalDist else "0 km",
+                    f"{int(totalDur // 60)}:{int(totalDur % 60):02d}",
+                    "traewelling_analysis_v10.py"
+                ]
+            })
+        return pd.DataFrame()
+
+    single_user = user_list[0] if user_list else ""
+    cursor.execute("SELECT lastUpdated, displayname, profilepicture, mastodonUrl, bio, totalDistance, totalDuration FROM users WHERE username = ?", (single_user,))
     row = cursor.fetchone()
     if row:
         lastUpdated, displayname, profilepicture, mastodon, bio, totalDist, totalDur = row
@@ -2567,10 +2629,10 @@ SHEET_METRICS_SCHEMA = {
     },
     'journeys': {
         'mode': 'columns',
-        'fixed_cols': [],
+        'fixed_cols': ['User'],
         'label': 'Spalten in der Fahrtenliste',
         'items': [
-            'Linie', 'Kategorie', 'Fahrtnummer', 'Betreiber', 'Grund', 'Fahrzeugnummer',
+            'User', 'Linie', 'Kategorie', 'Fahrtnummer', 'Betreiber', 'Grund', 'Fahrzeugnummer',
             'Abfahrtshaltestelle', 'Abfahrt geplant', 'Abfahrt real', 'Abw ab',
             'Zwischenhaltestellen', 'Zielstation', 'Ankunft geplant', 'Ankunft real', 'Abw an',
             'Reisezeit plan (min)', 'Reisezeit (min)', 'Reisezeit (hh:mm)', 'Delta', 'Delta pro Planzeit',
@@ -2847,6 +2909,9 @@ def resolve_filtered_status_ids(conn: sqlite3.Connection, usernames: list[str], 
             b_val = 1 if ('ja' in v_str or '1' in v_str or 'true' in v_str) else 0
             conds.append(f"j_flt.{col} = ?")
             params.append(b_val)
+        elif col in ('username', 'User'):
+            conds.append("j_flt.username = ?")
+            params.append(str(val))
         elif col in AVAILABLE_GROUP_COLUMNS:
             sql_expr = AVAILABLE_GROUP_COLUMNS[col]['sql'].replace('j.', 'j_flt.')
             if val is None or str(val) == '' or str(val) == 'None':
@@ -3165,11 +3230,12 @@ def create_user_stats_dataframe(conn: sqlite3.Connection, username: str, start_d
     total_prev_dist = res[18] or 0
 
     params_stations = params + params
+    date_query_j = re.sub(r'(?<!\.)\busername\b', 'j.username', date_query)
     query_stations = f"""
     SELECT COUNT(DISTINCT stopName) FROM (
-        SELECT s.stopName FROM journeys j JOIN stops s ON j.originId = s.id {date_query.replace('username', 'j.username')}
+        SELECT s.stopName FROM journeys j JOIN stops s ON j.originId = s.id {date_query_j}
         UNION
-        SELECT s.stopName FROM journeys j JOIN stops s ON j.destinationId = s.id {date_query.replace('username', 'j.username')}
+        SELECT s.stopName FROM journeys j JOIN stops s ON j.destinationId = s.id {date_query_j}
     )
     """
     cursor.execute(query_stations, params_stations)
@@ -3366,14 +3432,16 @@ def create_user_stops_dataframe_with_inter(conn: sqlite3.Connection, username: s
     merged_df.sort_values(by=['insgesamt'], ascending=False, inplace=True)
     return merged_df
 
-def create_user_excel_file(conn: sqlite3.Connection, username: str, start_date: str = '', end_date: str = '',
+def create_user_excel_file(conn: sqlite3.Connection, username: str | list[str] | tuple[str, ...], start_date: str = '', end_date: str = '',
                            create_picture: bool = True, custom_settings: dict = None,
                            creator_username: str | None = None) -> str:
     """Erstellt das persönliche Excel-Fahrtenbuch dynamisch anhand der gespeicherten JSON-Konfiguration."""
     kwargs = dict(conn=conn, username=username, start_date=start_date, end_date=end_date)
+    first_user = username[0] if isinstance(username, (list, tuple, set)) and username else (username or '')
+    user_str = "_".join(username) if isinstance(username, (list, tuple, set)) else str(username)
 
     if custom_settings is None:
-        settings_owner = creator_username or get_auth_user() or username
+        settings_owner = creator_username or get_auth_user() or first_user
         custom_settings = get_user_excel_settings(conn, settings_owner)
 
     user_sheets = [s for s in custom_settings.get('user_sheets', []) if s.get('enabled', True) is not False]
@@ -3423,7 +3491,7 @@ def create_user_excel_file(conn: sqlite3.Connection, username: str, start_date: 
             )
         elif stype == 'temporal':
             g_type = sheet_cfg.get('grouping_type', 'time_of_day')
-            df = create_temporal_stats_dataframe(temporal_base_df, grouping_type=g_type, username=username)
+            df = create_temporal_stats_dataframe(temporal_base_df, grouping_type=g_type, username=user_str)
         elif stype == 'geo':
             g_col = sheet_cfg.get('geo_column', 'countryName')
             df = create_geo_dataframe(conn, username, g_col, start_date, end_date)
@@ -3436,7 +3504,7 @@ def create_user_excel_file(conn: sqlite3.Connection, username: str, start_date: 
     output_dir = get_export_dir('user', creator_username=creator_username)
     
     date_suffix = get_date_suffix(start_date, end_date)
-    file_path = output_dir / f"{username}{date_suffix}_data.xlsx"
+    file_path = output_dir / f"{user_str}{date_suffix}_data.xlsx"
     
     print(f"[EXCEL] Speichere Datei: {file_path.name}")
     
@@ -3925,7 +3993,7 @@ def create_temporal_stats_dataframe(df_raw: pd.DataFrame, grouping_type: str, cr
 # PLOTS UND KARTEN (VISUALISIERUNGEN)
 # ==========================================
 
-def create_ganglinie_plot(username: str, grouping_type: str, conn: sqlite3.Connection = None,
+def create_ganglinie_plot(username: str | list[str] | tuple[str, ...], grouping_type: str, conn: sqlite3.Connection = None,
                           start_date: str = '', end_date: str = '', given_df: pd.DataFrame = None,
                           creator_username: str | None = None) -> str | None:
     if conn is None:
@@ -3962,7 +4030,8 @@ def create_ganglinie_plot(username: str, grouping_type: str, conn: sqlite3.Conne
     plt.tight_layout()
 
     date_suffix = get_date_suffix(start_date, end_date)
-    file_path = export_dir / f"{username}_{grouping_type}{date_suffix}_ganglinie.png"
+    user_str = "_".join(username) if isinstance(username, (list, tuple, set)) else str(username)
+    file_path = export_dir / f"{user_str}_{grouping_type}{date_suffix}_ganglinie.png"
     plt.savefig(file_path, dpi=300, bbox_inches='tight')
     plt.close()
     return file_path.name
@@ -3970,10 +4039,67 @@ def create_ganglinie_plot(username: str, grouping_type: str, conn: sqlite3.Conne
 
 def create_verspaetungs_verteilungen_plot(username: str | list, conn: sqlite3.Connection = None,
                                           start_date: str = '', end_date: str = '',
-                                          creator_username: str | None = None) -> list[str]:
+                                          creator_username: str | None = None,
+                                          combined: bool = False) -> list[str]:
     from scipy.stats import norm, poisson, gaussian_kde
     if conn is None:
         conn = init_db()
+
+    if combined and isinstance(username, (list, tuple, set)) and len(username) > 1:
+        user_list = [u for u in username if u]
+        params, date_query = params_and_date_query(user_list, start_date, end_date)
+        query = f"SELECT arrivalDelay FROM journeys {date_query} AND arrivalDelay IS NOT NULL"
+        df = pd.read_sql_query(query, conn, params=params)
+        if df.empty:
+            return []
+
+        delays = df['arrivalDelay'].dropna()
+        if delays.empty:
+            return []
+        mu, sigma = delays.mean(), delays.std()
+
+        delays_poisson = delays[delays >= 0]
+        lambda_val = delays_poisson.mean() if not delays_poisson.empty else 0
+
+        kde = gaussian_kde(delays)
+        kde.set_bandwidth(bw_method=0.1)
+
+        export_dir = get_export_dir('verspaetungs_plots', creator_username=creator_username)
+
+        fig, ax = plt.subplots(figsize=(10, 6))
+        xlim_min = max(delays.min() - 2, -10)
+        xlim_max = min(delays.quantile(0.99) + 5, 60)
+        bins = np.arange(xlim_min, xlim_max + 2, 1) - 0.5
+        
+        ax.hist(delays, bins=bins, density=True, alpha=0.5, color='#004488', edgecolor='black', label='Reale Daten')
+
+        x_cont = np.linspace(xlim_min, xlim_max, 500)
+        ax.plot(x_cont, norm.pdf(x_cont, mu, sigma), 'r-', linewidth=2.5, label=f'Gauß (μ={mu:.2f}, σ={sigma:.2f})')
+
+        x_poisson = np.arange(0, int(xlim_max) + 1)
+        ax.plot(x_poisson, poisson.pmf(x_poisson, lambda_val), 'g--', linewidth=2.5, label=f'Poisson (λ={lambda_val:.2f})')
+        ax.plot(x_cont, kde.evaluate(x_cont), color='purple', linestyle='-', linewidth=2.5, label='KDE')
+
+        ax.axvline(mu, color='red', linestyle='--', linewidth=1.5, label=f'Mittelwert ({mu:.2f} min)')
+        ax.axvline(mu + sigma, color='orange', linestyle=':', linewidth=1.5)
+        ax.axvline(mu - sigma, color='orange', linestyle=':', linewidth=1.5)
+
+        ax.set_title(f'Ankunftsverspätung: Verteilungs-Vergleich ({", ".join(user_list)})', fontsize=12, fontweight='bold')
+        ax.set_xlabel('Verspätung (Minuten)', fontsize=10)
+        ax.set_ylabel('Dichte', fontsize=10)
+        ax.set_xlim(xlim_min, xlim_max)
+
+        ax.legend(loc='upper right')
+        ax.yaxis.grid(True)
+        ax.set_axisbelow(True)
+        plt.tight_layout()
+
+        date_suffix = get_date_suffix(start_date, end_date)
+        file_path = export_dir / f"{'_'.join(user_list)}_verspaetungs_verteilungen_plot{date_suffix}.png"
+        plt.savefig(file_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        return [file_path.name]
+
     usernames = [username] if isinstance(username, str) else username
     created_files = []
 
@@ -4032,6 +4158,64 @@ def create_verspaetungs_verteilungen_plot(username: str | list, conn: sqlite3.Co
     return created_files
 
 
+def encode_polyline_coords(coords: list) -> str:
+    """Kodiert GeoJSON-Koordinaten [[lon, lat], ...] als Google Encoded Polyline (Precision 5, Faktor 1e5).
+    Dekodierung liefert Standard-Google-Polyline-Paare [latE5, lonE5]."""
+    if not coords:
+        return ""
+    out = []
+    prev_lat = 0
+    prev_lon = 0
+    for pt in coords:
+        if not pt or len(pt) < 2:
+            continue
+        lon_e5 = int(round(float(pt[0]) * 1e5))
+        lat_e5 = int(round(float(pt[1]) * 1e5))
+        for diff in (lat_e5 - prev_lat, lon_e5 - prev_lon):
+            v = ~(diff << 1) if diff < 0 else (diff << 1)
+            while v >= 0x20:
+                out.append(chr((0x20 | (v & 0x1f)) + 63))
+                v >>= 5
+            out.append(chr(v + 63))
+        prev_lat = lat_e5
+        prev_lon = lon_e5
+    return "".join(out)
+
+
+def encode_geojson_geometry(geom_str: str | dict | None) -> list[str]:
+    """Wandelt eine GeoJSON LineString/MultiLineString-Geometrie in eine Liste von Encoded-Polyline-Strings um."""
+    if not geom_str:
+        return []
+    if isinstance(geom_str, str):
+        try:
+            geom = json.loads(geom_str)
+        except Exception:
+            return []
+    elif isinstance(geom_str, dict):
+        geom = geom_str
+    else:
+        return []
+
+    if not isinstance(geom, dict):
+        return []
+    gtype = geom.get("type")
+    coords = geom.get("coordinates") or []
+    if gtype == "LineString":
+        lines = [coords]
+    elif gtype == "MultiLineString":
+        lines = coords
+    else:
+        return []
+
+    encoded_lines = []
+    for line in lines:
+        if isinstance(line, list) and len(line) >= 2:
+            enc = encode_polyline_coords(line)
+            if enc:
+                encoded_lines.append(enc)
+    return encoded_lines
+
+
 def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, log_callback=None) -> dict:
     polyline_data = {}
     current_index = 0
@@ -4046,13 +4230,9 @@ def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, 
         repeat_bool = True
         while repeat_bool:
             try:
-                response = requests.get(url, headers={
-                    'accept': 'application/json',
-                    'Authorization': f'Bearer {api_token}',
-                    'User-Agent': 'TraewellingAnalysis_v10 tee_beutel'
-                })
-                response.raise_for_status()
+                response, api_token = traewelling_api_get(url, api_token, conn=conn)
                 set_remaining(response.headers.get('x-ratelimit-remaining'))
+                response.raise_for_status()
 
                 features = response.json().get('data', {}).get('features', [])
 
@@ -4062,13 +4242,21 @@ def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, 
                     sid = feature.get('properties', {}).get('statusId')
                     geometry = feature.get('geometry')
                     if sid and geometry:
+                        try:
+                            sid_key = int(sid)
+                        except (TypeError, ValueError):
+                            sid_key = sid
                         geom_str = json.dumps(geometry, ensure_ascii=False)
-                        batch_geom[sid] = geom_str
-                        polyline_data[sid] = geom_str
+                        batch_geom[sid_key] = geom_str
+                        polyline_data[sid_key] = geom_str
 
                 for sid in batch:
-                    geom_str = batch_geom.get(sid, "")
-                    cursor.execute("REPLACE INTO polylines(statusId, geometry) VALUES(?, ?)", (sid, geom_str))
+                    try:
+                        sid_key = int(sid)
+                    except (TypeError, ValueError):
+                        sid_key = sid
+                    geom_str = batch_geom.get(sid_key, "")
+                    cursor.execute("REPLACE INTO polylines(statusId, geometry) VALUES(?, ?)", (sid_key, geom_str))
 
                 conn.commit()  # Speichert direkt nach jedem 50er-Block ab
 
@@ -4079,7 +4267,7 @@ def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, 
                 print(cd_msg)
                 safe_log(log_callback, cd_msg, replace=(current_index > 50))
             except Exception as e:
-                if isinstance(e, requests.exceptions.HTTPError) and e.response.status_code == 429:
+                if isinstance(e, requests.exceptions.HTTPError) and e.response is not None and e.response.status_code == 429:
                     sleep(30)
                 else:
                     log_error_to_db(username=None, error=e, context=f"fetch_polylines ({url})", conn=conn)

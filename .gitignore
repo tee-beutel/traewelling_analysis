@@ -30,3 +30,4 @@ env/
 bench_*.py
 test_regression.py
 baseline_snapshot.json
+/skills/system/run-workflow/SKILL.md
