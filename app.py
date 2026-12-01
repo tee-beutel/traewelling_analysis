@@ -6,6 +6,10 @@ import requests
 import uuid
 import threading
 import json
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import math
 import shutil
 import hashlib
@@ -3446,6 +3450,70 @@ def brew_coffee():
         <p><a href="/">Zurück zum Bahnhof</a></p>
     """), 418
 
+
+
+_MAINTENANCE_WORKER_LOCK_FILE = None
+_MAINTENANCE_WORKER_THREAD = None
+_MAINTENANCE_WORKER_INIT_LOCK = threading.Lock()
+
+
+def start_background_maintenance_worker(interval_seconds: int = 600):
+    """Startet genau einen ausfallsicheren 10-Minuten-Hintergrund-Worker (Gunicorn- & Reloader-sicher)."""
+    global _MAINTENANCE_WORKER_LOCK_FILE, _MAINTENANCE_WORKER_THREAD
+
+    if os.environ.get('WERKZEUG_RUN_MAIN') == 'false' or (
+        app.debug and os.environ.get('WERKZEUG_RUN_MAIN') != 'true'
+    ):
+        return None
+
+    with _MAINTENANCE_WORKER_INIT_LOCK:
+        if _MAINTENANCE_WORKER_THREAD is not None and _MAINTENANCE_WORKER_THREAD.is_alive():
+            return _MAINTENANCE_WORKER_THREAD
+
+        if fcntl is not None:
+            lock_path = Path.cwd() / '.maintenance_worker.lock'
+            lock_fh = open(lock_path, 'a+', encoding='utf-8')
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                lock_fh.close()
+                return None
+            _MAINTENANCE_WORKER_LOCK_FILE = lock_fh
+
+        def _maintenance_worker_loop():
+            time.sleep(15)
+            while True:
+                conn = None
+                try:
+                    cleanup_old_files()
+                    conn = ta.init_db()
+                    ta.refresh_recent_trip_stopovers(conn=conn, window_minutes=15)
+                except Exception as e:
+                    ta.log_error(
+                        username=None,
+                        error=e,
+                        context="background_maintenance_worker"
+                    )
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                time.sleep(max(1, int(interval_seconds)))
+
+        worker_thread = threading.Thread(
+            target=_maintenance_worker_loop,
+            daemon=True,
+            name="TraewellingMaintenanceWorker"
+        )
+        worker_thread.start()
+        _MAINTENANCE_WORKER_THREAD = worker_thread
+        return worker_thread
+
+
+if os.environ.get('TRAEWELLING_DISABLE_MAINTENANCE_WORKER') != '1':
+    start_background_maintenance_worker(interval_seconds=600)
 
 
 if __name__ == '__main__':

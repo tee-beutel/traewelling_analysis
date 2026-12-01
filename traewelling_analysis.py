@@ -1744,14 +1744,17 @@ def _calc_delay_minutes(planned_str: str | None, real_str: str | None) -> int | 
         return None
 
 
-def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict) -> None:
-    if not stopovers_by_trip_id:
+def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict,
+                        requested_trip_ids: list | set | None = None) -> None:
+    if not stopovers_by_trip_id and not requested_trip_ids:
         return
 
+    stopovers_by_trip_id = stopovers_by_trip_id or {}
     cursor = conn.cursor()
     now_iso = datetime.now().isoformat()
     station_dicts = []
-    synced_rows = []
+    parsed_trips = []
+    processed_trip_ids = set()
 
     for raw_trip_id, raw_stops in stopovers_by_trip_id.items():
         if raw_trip_id is None or str(raw_trip_id).strip().lower() in ('', 'none'):
@@ -1761,9 +1764,8 @@ def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict) ->
         except (ValueError, TypeError):
             continue
 
+        processed_trip_ids.add(trip_id)
         stop_list = raw_stops if isinstance(raw_stops, list) else []
-        cursor.execute("DELETE FROM trip_stopovers WHERE tripId = ?", (trip_id,))
-
         stopover_rows = []
         for stop_idx, st in enumerate(stop_list):
             if not isinstance(st, dict):
@@ -1812,6 +1814,15 @@ def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict) ->
                 1 if st.get('cancelled') else 0
             ))
 
+        parsed_trips.append((trip_id, stopover_rows))
+
+    # FK-Konsistenz: Haltestellen zuerst anlegen/anreichern, bevor trip_stopovers eingefügt wird
+    if station_dicts:
+        upsert_stops_from_station_objects(conn, station_dicts)
+
+    synced_rows = []
+    for trip_id, stopover_rows in parsed_trips:
+        cursor.execute("DELETE FROM trip_stopovers WHERE tripId = ?", (trip_id,))
         if stopover_rows:
             cursor.executemany(
                 '''INSERT INTO trip_stopovers(
@@ -1828,6 +1839,18 @@ def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict) ->
         status_str = 'ok' if stopover_rows else 'empty'
         synced_rows.append((trip_id, status_str, len(stopover_rows), now_iso))
 
+    if requested_trip_ids:
+        for raw_req_id in requested_trip_ids:
+            if raw_req_id is None or str(raw_req_id).strip().lower() in ('', 'none'):
+                continue
+            try:
+                req_tid = int(raw_req_id)
+            except (ValueError, TypeError):
+                continue
+            if req_tid not in processed_trip_ids:
+                processed_trip_ids.add(req_tid)
+                synced_rows.append((req_tid, 'empty', 0, now_iso))
+
     if synced_rows:
         cursor.executemany(
             '''INSERT INTO synced_trips(tripId, status, stopCount, syncedAt)
@@ -1840,8 +1863,6 @@ def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict) ->
         )
 
     conn.commit()
-    if station_dicts:
-        upsert_stops_from_station_objects(conn, station_dicts)
 
 
 def _normalize_api_stopovers(raw_stops: list[dict]) -> list[dict]:
@@ -1963,6 +1984,334 @@ def _resolve_stop_indices_and_inter_stops(stopovers_norm: list[dict], origin: di
         inter_stops = None
 
     return origin_stop_index, dest_stop_index, inter_stops, inter_stops_number
+
+
+def _parse_iso_dt_safe(val: str | None) -> datetime | None:
+    if not val or not isinstance(val, str):
+        return None
+    try:
+        return datetime.fromisoformat(val.replace('Z', '+00:00'))
+    except Exception:
+        return None
+
+
+def sync_journeys_from_trip_stopovers(conn: sqlite3.Connection, trip_ids: list[int]) -> int:
+    if not trip_ids:
+        return 0
+
+    unique_trip_ids = []
+    seen_tids = set()
+    for raw_tid in trip_ids:
+        if raw_tid is None:
+            continue
+        try:
+            tid_int = int(raw_tid)
+        except (ValueError, TypeError):
+            continue
+        if tid_int not in seen_tids:
+            seen_tids.add(tid_int)
+            unique_trip_ids.append(tid_int)
+
+    if not unique_trip_ids:
+        return 0
+
+    cursor = conn.cursor()
+    updated_count = 0
+
+    for tid in unique_trip_ids:
+        cursor.execute(
+            '''SELECT ts.stopIndex, ts.stopoverId, ts.stationId,
+                      COALESCE(s.stopName, CAST(ts.stationId AS TEXT)) AS stopName,
+                      ts.arrivalPlanned, ts.arrivalReal,
+                      ts.departurePlanned, ts.departureReal,
+                      ts.arrivalPlatformPlanned, ts.arrivalPlatformReal,
+                      ts.departurePlatformPlanned, ts.departurePlatformReal,
+                      ts.platform, ts.cancelled
+               FROM trip_stopovers ts
+               LEFT JOIN stops s ON ts.stationId = s.id
+               WHERE ts.tripId = ?
+               ORDER BY ts.stopIndex ASC''',
+            (tid,)
+        )
+        so_rows = cursor.fetchall()
+        if not so_rows:
+            continue
+
+        stopovers_norm = []
+        stopover_by_idx = {}
+        for r in so_rows:
+            so_dict = {
+                'stopIndex': r[0],
+                'stopoverId': r[1],
+                'stationId': r[2],
+                'stopName': r[3],
+                'arrivalPlanned': r[4],
+                'arrivalReal': r[5],
+                'departurePlanned': r[6],
+                'departureReal': r[7],
+                'arrivalPlatformPlanned': r[8],
+                'arrivalPlatformReal': r[9],
+                'departurePlatformPlanned': r[10],
+                'departurePlatformReal': r[11],
+                'platform': r[12],
+                'cancelled': r[13],
+            }
+            stopovers_norm.append(so_dict)
+            stopover_by_idx[r[0]] = so_dict
+
+        cursor.execute(
+            '''SELECT statusId, originId, destinationId,
+                      originStopoverId, destinationStopoverId,
+                      originStopIndex, destinationStopIndex,
+                      originPlatformPlanned, originPlatformReal,
+                      destinationPlatformPlanned, destinationPlatformReal,
+                      originCancelled, destinationCancelled,
+                      interStops, interStopsNumber,
+                      departurePlanned, departureFromRealtime, departureManual,
+                      arrivalPlanned, arrivalFromRealtime, arrivalManual
+               FROM journeys
+               WHERE tripId = ?''',
+            (tid,)
+        )
+        j_rows = cursor.fetchall()
+        for jr in j_rows:
+            (status_id, origin_id, dest_id,
+             orig_so_id, dest_so_id,
+             old_orig_idx, old_dest_idx,
+             old_op_plan, old_op_real,
+             old_dp_plan, old_dp_real,
+             old_o_can, old_d_can,
+             old_inter_stops, old_inter_num,
+             dep_planned, old_dep_rt, dep_manual,
+             arr_planned, old_arr_rt, arr_manual) = jr
+
+            origin_hint = {
+                'id': origin_id,
+                'stopoverId': orig_so_id,
+                'departurePlanned': dep_planned,
+            }
+            dest_hint = {
+                'id': dest_id,
+                'stopoverId': dest_so_id,
+                'arrivalPlanned': arr_planned,
+            }
+
+            orig_idx, dest_idx, inter_stops, inter_stops_num = _resolve_stop_indices_and_inter_stops(
+                stopovers_norm, origin_hint, dest_hint
+            )
+
+            if orig_idx is None and old_orig_idx in stopover_by_idx:
+                orig_idx = old_orig_idx
+            if dest_idx is None and old_dest_idx in stopover_by_idx:
+                dest_idx = old_dest_idx
+
+            if (inter_stops is None and orig_idx is not None and dest_idx is not None
+                    and dest_idx > orig_idx):
+                pos_by_idx = {s['stopIndex']: pos for pos, s in enumerate(stopovers_norm)}
+                if orig_idx in pos_by_idx and dest_idx in pos_by_idx:
+                    p0, p1 = pos_by_idx[orig_idx], pos_by_idx[dest_idx]
+                    if p1 > p0:
+                        inter_stops_num = p1 - p0 - 1
+                        inter_stops = json.dumps(
+                            [s['stopName'] for s in stopovers_norm[p0 + 1:p1]],
+                            ensure_ascii=False
+                        )
+
+            origin_so = stopover_by_idx.get(orig_idx)
+            dest_so = stopover_by_idx.get(dest_idx)
+
+            if origin_so is not None:
+                new_orig_so_id = origin_so['stopoverId'] if origin_so['stopoverId'] is not None else orig_so_id
+                new_op_plan = origin_so['departurePlatformPlanned'] or origin_so['arrivalPlatformPlanned']
+                new_op_real = origin_so['departurePlatformReal'] or origin_so['platform'] or origin_so['arrivalPlatformReal']
+                new_o_can = 1 if origin_so['cancelled'] else 0
+                new_dep_rt = origin_so['departureReal']
+            else:
+                new_orig_so_id = orig_so_id
+                new_op_plan = old_op_plan
+                new_op_real = old_op_real
+                new_o_can = old_o_can
+                new_dep_rt = old_dep_rt
+
+            if dest_so is not None:
+                new_dest_so_id = dest_so['stopoverId'] if dest_so['stopoverId'] is not None else dest_so_id
+                new_dp_plan = dest_so['arrivalPlatformPlanned'] or dest_so['departurePlatformPlanned']
+                new_dp_real = dest_so['arrivalPlatformReal'] or dest_so['platform'] or dest_so['departurePlatformReal']
+                new_d_can = 1 if dest_so['cancelled'] else 0
+                new_arr_rt = dest_so['arrivalReal']
+            else:
+                new_dest_so_id = dest_so_id
+                new_dp_plan = old_dp_plan
+                new_dp_real = old_dp_real
+                new_d_can = old_d_can
+                new_arr_rt = old_arr_rt
+
+            if inter_stops is None:
+                inter_stops = old_inter_stops
+                inter_stops_num = old_inter_num
+
+            departure_final = (dep_manual or new_dep_rt or dep_planned)
+            arrival_final = (arr_manual or new_arr_rt or arr_planned)
+            realtime_availability = bool(dep_manual or arr_manual or new_dep_rt or new_arr_rt)
+            realtime_from_dataprovider = bool(new_dep_rt or new_arr_rt)
+
+            dp_dt = _parse_iso_dt_safe(dep_planned)
+            df_dt = _parse_iso_dt_safe(departure_final)
+            ap_dt = _parse_iso_dt_safe(arr_planned)
+            af_dt = _parse_iso_dt_safe(arrival_final)
+
+            departure_delay = int((df_dt - dp_dt).total_seconds() / 60) if df_dt and dp_dt else 0
+            arrival_delay = int((af_dt - ap_dt).total_seconds() / 60) if af_dt and ap_dt else 0
+            duration_planned = int((ap_dt - dp_dt).total_seconds() / 60) if ap_dt and dp_dt else 0
+            duration_real = int((af_dt - df_dt).total_seconds() / 60) if af_dt and df_dt else 0
+            time_delta = duration_real - duration_planned
+
+            if not realtime_availability:
+                departure_final = None
+                arrival_final = None
+
+            cursor.execute(
+                '''UPDATE journeys
+                   SET originStopoverId = ?,
+                       destinationStopoverId = ?,
+                       originStopIndex = ?,
+                       destinationStopIndex = ?,
+                       originPlatformPlanned = ?,
+                       originPlatformReal = ?,
+                       destinationPlatformPlanned = ?,
+                       destinationPlatformReal = ?,
+                       originCancelled = ?,
+                       destinationCancelled = ?,
+                       interStops = ?,
+                       interStopsNumber = ?,
+                       departureFromRealtime = ?,
+                       arrivalFromRealtime = ?,
+                       departureFinal = ?,
+                       arrivalFinal = ?,
+                       realtimeAvailability = ?,
+                       realtimeFromDataprovider = ?,
+                       departureDelay = ?,
+                       arrivalDelay = ?,
+                       durationReal = ?,
+                       timeDelta = ?
+                   WHERE statusId = ?''',
+                (
+                    new_orig_so_id, new_dest_so_id,
+                    orig_idx, dest_idx,
+                    new_op_plan, new_op_real,
+                    new_dp_plan, new_dp_real,
+                    new_o_can, new_d_can,
+                    inter_stops, inter_stops_num,
+                    new_dep_rt, new_arr_rt,
+                    departure_final, arrival_final,
+                    realtime_availability, realtime_from_dataprovider,
+                    departure_delay, arrival_delay,
+                    duration_real, time_delta,
+                    status_id,
+                )
+            )
+            updated_count += 1
+
+    conn.commit()
+    return updated_count
+
+
+def refresh_recent_trip_stopovers(conn: sqlite3.Connection | None = None, window_minutes: int = 15) -> dict:
+    own_conn = False
+    if conn is None:
+        conn = init_db()
+        own_conn = True
+
+    updated_trips = 0
+    updated_journeys = 0
+    trip_ids: list[int] = []
+
+    try:
+        cursor = conn.cursor()
+        window_param = f"-{max(1, int(window_minutes))} minutes"
+        cursor.execute(
+            '''SELECT tripId FROM trip_stopovers
+               GROUP BY tripId
+               HAVING MAX(datetime(COALESCE(arrivalReal, arrivalPlanned, departureReal, departurePlanned)))
+                      >= datetime('now', ?)
+               UNION
+               SELECT DISTINCT tripId FROM journeys
+               WHERE tripId IS NOT NULL
+                 AND datetime(COALESCE(arrivalFinal, arrivalPlanned, departureFinal, departurePlanned))
+                     >= datetime('now', ?)''',
+            (window_param, window_param)
+        )
+        seen = set()
+        for row in cursor.fetchall():
+            raw_tid = row[0]
+            if raw_tid is None:
+                continue
+            try:
+                tid_int = int(raw_tid)
+            except (ValueError, TypeError):
+                continue
+            if tid_int not in seen:
+                seen.add(tid_int)
+                trip_ids.append(tid_int)
+
+        headers = {
+            'Accept': 'application/json',
+            'User-Agent': 'TraewellingAnalysis_v11 tee_beutel'
+        }
+
+        for i in range(0, len(trip_ids), 50):
+            batch = trip_ids[i:i + 50]
+            joined_ids = "%2C".join(str(tid) for tid in batch)
+            url = f"https://traewelling.de/api/v1/stopovers/{joined_ids}"
+
+            try:
+                resp = requests.get(url, headers=headers, timeout=20)
+                if resp.status_code == 429:
+                    print(f"[WARNUNG] refresh_recent_trip_stopovers: HTTP 429 Rate Limit bei Batch {i // 50 + 1} – breche aktuellen Durchlauf ab.")
+                    break
+                resp.raise_for_status()
+
+                if 'x-ratelimit-remaining' in resp.headers:
+                    set_remaining(resp.headers.get('x-ratelimit-remaining'))
+
+                raw_data = resp.json().get('data', {})
+                if isinstance(raw_data, list) and len(batch) == 1:
+                    fetched_stopovers = {str(batch[0]): raw_data}
+                elif isinstance(raw_data, dict):
+                    fetched_stopovers = raw_data
+                else:
+                    fetched_stopovers = {}
+
+                if fetched_stopovers:
+                    save_trip_stopovers(conn, fetched_stopovers)
+                    batch_updated_tids = []
+                    for k in fetched_stopovers.keys():
+                        try:
+                            batch_updated_tids.append(int(k))
+                        except (ValueError, TypeError):
+                            pass
+                    updated_trips += len(batch_updated_tids)
+                    updated_journeys += sync_journeys_from_trip_stopovers(conn, batch_updated_tids)
+            except Exception as batch_err:
+                log_error_to_db(
+                    username=None,
+                    error=batch_err,
+                    context="refresh_recent_trip_stopovers",
+                    conn=conn
+                )
+                continue
+    finally:
+        if own_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    return {
+        'checked_trips': len(trip_ids),
+        'updated_trips': updated_trips,
+        'updated_journeys': updated_journeys,
+    }
 
 
 def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, stop_name: str = None,
@@ -2789,8 +3138,12 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                                                           log_callback=log_callback,
                                                           progress_callback=on_inter_progress,
                                                           rate_limit_callback=on_inter_rate_limit)
-            if inter_stations:
-                save_trip_stopovers(conn, inter_stations)
+            requested_trip_ids = [
+                s.get('checkin', {}).get('trip')
+                for s in statuses_needing_inter
+                if s.get('checkin', {}).get('trip') is not None
+            ]
+            save_trip_stopovers(conn, inter_stations, requested_trip_ids=requested_trip_ids)
             active_sec_step3 = (time() - t0_step3) - sleep_deduction_step3
             update_download_telemetry(conn, 'sec_per_inter_batch', active_sec_step3, total_inter_batches)
 
@@ -3610,6 +3963,21 @@ def get_user_excel_settings(conn: sqlite3.Connection, username: str) -> dict:
                     parsed['user_sheets'] = defaults['user_sheets']
                 if 'shared_sheets' not in parsed or not isinstance(parsed['shared_sheets'], list):
                     parsed['shared_sheets'] = defaults['shared_sheets']
+                legacy_ril_cols = {'origin.rilIdentifier', 'destination.rilIdentifier'}
+                for list_key in ('user_sheets', 'shared_sheets'):
+                    for sheet in parsed[list_key]:
+                        if not isinstance(sheet, dict):
+                            continue
+                        args = sheet.get('args')
+                        if isinstance(args, list) and any(col in legacy_ril_cols for col in args):
+                            cleaned_args = [col for col in args if col not in legacy_ril_cols]
+                            if cleaned_args:
+                                sheet['args'] = cleaned_args
+                            elif sheet.get('type') in ('grouped', 'shared_grouped'):
+                                sheet['args'] = ['category']
+                                sheet['enabled'] = False
+                            else:
+                                sheet['args'] = cleaned_args
                 return parsed
         except Exception:
             pass
