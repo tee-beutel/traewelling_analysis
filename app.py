@@ -1,4 +1,6 @@
 import os
+import io
+import base64
 import re
 import time
 import sqlite3
@@ -204,8 +206,8 @@ def get_user_download_lock(username: str) -> threading.Lock:
             USER_DOWNLOAD_LOCKS[username] = threading.Lock()
         return USER_DOWNLOAD_LOCKS[username]
 
-# Serverseitiger In-Memory-LRU-Cache für komprimierte Google-Encoded-Polylines (Precision 5)
-_ENCODED_POLYLINE_CACHE: OrderedDict[int, list[str]] = OrderedDict()
+# Serverseitiger In-Memory-LRU-Cache für komprimierte Google-Encoded-Polylines (Precision 5) + geschätzte Segmente
+_ENCODED_POLYLINE_CACHE: OrderedDict[int, tuple[list[str], list[list[int]]]] = OrderedDict()
 _ENCODED_POLYLINE_CACHE_LOCK = threading.Lock()
 _ENCODED_POLYLINE_CACHE_MAX = 50000
 
@@ -216,16 +218,18 @@ MAP_USER_COLORS = [
     '#ffe119', '#bfef45', '#fabed4', '#dcbeff', '#fffac8'
 ]
 
-def _get_cached_encoded_polyline(status_id: int):
+def _get_cached_encoded_polyline(status_id: int) -> tuple[list[str], list[list[int]]] | None:
     with _ENCODED_POLYLINE_CACHE_LOCK:
         val = _ENCODED_POLYLINE_CACHE.get(status_id)
         if val is not None:
             _ENCODED_POLYLINE_CACHE.move_to_end(status_id)
         return val
 
-def _set_cached_encoded_polyline(status_id: int, encoded_lines: list[str]) -> None:
+def _set_cached_encoded_polyline(status_id: int, encoded_lines: list[str],
+                                 estimated_segments: list[list[int]] | None = None) -> None:
+    est_val = estimated_segments if estimated_segments is not None else []
     with _ENCODED_POLYLINE_CACHE_LOCK:
-        _ENCODED_POLYLINE_CACHE[status_id] = encoded_lines
+        _ENCODED_POLYLINE_CACHE[status_id] = (encoded_lines, est_val)
         _ENCODED_POLYLINE_CACHE.move_to_end(status_id)
         while len(_ENCODED_POLYLINE_CACHE) > _ENCODED_POLYLINE_CACHE_MAX:
             _ENCODED_POLYLINE_CACHE.popitem(last=False)
@@ -508,7 +512,8 @@ def run_generation_task(task_id, creator, api_token, selected_users, start_date,
                                 conn, api_token, usernames=[user], start_date=start_date, end_date=end_date,
                                 log_callback=log, lite_version=options['gen_map_lite'], creator_username=creator,
                                 progress_callback=make_polyline_progress_cb(idx + 1, user),
-                                check_stop_callback=check_stop
+                                check_stop_callback=check_stop,
+                                hide_estimated=bool(options.get('gen_map_hide_estimated', False))
                             )
                             completed_exports += 1
                             if map_filename:
@@ -584,7 +589,8 @@ def run_generation_task(task_id, creator, api_token, selected_users, start_date,
                         conn, api_token, usernames=selected_users, start_date=start_date, end_date=end_date,
                         log_callback=log, lite_version=options['gen_map_lite'], creator_username=creator,
                         progress_callback=make_polyline_progress_cb(total, f'{total} User (Team)'),
-                        check_stop_callback=check_stop
+                        check_stop_callback=check_stop,
+                        hide_estimated=bool(options.get('gen_map_hide_estimated', False))
                     )
                     completed_exports += 1
                     if shared_map:
@@ -746,6 +752,7 @@ def run_debug_task(task_id, username, fix_type):
                     return
                 log(f"[{idx}/{total}] Lade Fahrt {status_id} neu...")
                 ta.reload_single_status(conn, api_token, status_id)
+                _evict_cached_encoded_polyline(status_id)
                 update_debug_progress('Fahrten neu laden', idx, total, f"[{idx}/{total}] Fahrt #{status_id}")
 
             log("✅ Alle betroffenen Fahrten wurden neu geladen.")
@@ -881,13 +888,20 @@ def run_polyline_download_task(task_id, creator, api_token, missing_ids):
                 }
 
             def on_batch(batch_geom):
+                sids = []
+                geom_by_sid = {}
                 for sid_k, g_str in (batch_geom or {}).items():
                     try:
                         sid_int = int(sid_k)
                     except (TypeError, ValueError):
                         continue
+                    sids.append(sid_int)
+                    geom_by_sid[sid_int] = g_str
+                est_map = ta.ensure_estimated_segments_computed(conn, sids) if sids else {}
+                for sid_int in sids:
+                    g_str = geom_by_sid[sid_int]
                     enc = ta.encode_geojson_geometry(g_str) if g_str else []
-                    _set_cached_encoded_polyline(sid_int, enc)
+                    _set_cached_encoded_polyline(sid_int, enc, est_map.get(sid_int, []))
 
             ta.fetch_polylines(
                 conn,
@@ -1173,6 +1187,7 @@ def dashboard():
                 elif folder_type == 'shared': display_group = 'Team-Auswertungen'
                 elif folder_type == 'verspaetungs_plots': display_group = 'Verspätungs-Verteilungen'
                 elif folder_type == 'timelines': display_group = 'Timelines'
+                elif folder_type == 'recaps': display_group = 'Social-Media Recaps'
                 elif folder_type == 'polylines':
                     if 'stops_map' in file: display_group = 'Haltestellenkarten'
                     else: display_group = 'Streckenkarten'
@@ -1186,6 +1201,7 @@ def dashboard():
     category_order = [
         'Excel-Fahrtenbücher',
         'Team-Auswertungen',
+        'Social-Media Recaps',
         'Timelines',
         'Streckenkarten',
         'Haltestellenkarten',
@@ -1231,6 +1247,7 @@ def start_generation():
         'gen_time': request.form.get('gen_time') == 'on',
         'gen_map': request.form.get('gen_map') == 'on',
         'gen_map_lite': request.form.get('gen_map_lite') == 'on',
+        'gen_map_hide_estimated': request.form.get('gen_map_hide_estimated') == 'on',
         'gen_stop_map': request.form.get('gen_stop_map') == 'on',
         'gen_stop_map_lite': request.form.get('gen_stop_map_lite') == 'on',
         'gen_stop_map_include_inter': request.form.get('gen_stop_map_include_inter') == 'on',
@@ -1319,6 +1336,7 @@ def delete_category():
             elif folder_type == 'shared': display_group = 'Team-Auswertungen'
             elif folder_type == 'verspaetungs_plots': display_group = 'Verspätungs-Verteilungen'
             elif folder_type == 'timelines': display_group = 'Timelines'
+            elif folder_type == 'recaps': display_group = 'Social-Media Recaps'
             elif folder_type == 'polylines':
                 if 'stops_map' in file: display_group = 'Haltestellenkarten'
                 else: display_group = 'Streckenkarten'
@@ -1955,12 +1973,20 @@ def debug_fix_item(check_type, item_id):
         if check_type == 'journey':
             cursor.execute("DELETE FROM journeys WHERE statusId = ?", (item_id,))
             cursor.execute("DELETE FROM polylines WHERE statusId = ?", (item_id,))
+            try:
+                _evict_cached_encoded_polyline(int(item_id))
+            except (TypeError, ValueError):
+                pass
             msg = "Fahrt und zugehörige Polyline gelöscht. Sie wird beim nächsten Sync neu geladen."
         elif check_type == 'stop':
             cursor.execute("DELETE FROM stops WHERE id = ?", (item_id,))
             msg = "Haltestelle gelöscht. Sie wird bei der nächsten Fahrtenberechnung neu geladen."
         elif check_type == 'polyline':
             cursor.execute("DELETE FROM polylines WHERE statusId = ?", (item_id,))
+            try:
+                _evict_cached_encoded_polyline(int(item_id))
+            except (TypeError, ValueError):
+                pass
             msg = "Polyline gelöscht. Sie wird beim nächsten Sync neu geladen."
         else:
             return jsonify({'success': False, 'message': 'Unbekannter Typ'})
@@ -2563,6 +2589,7 @@ def api_interactive_visual():
     filters = payload.get('filters') or []
     lite = bool(payload.get('lite_version', False))
     include_inter = bool(payload.get('include_inter', False))
+    hide_estimated = bool(payload.get('hide_estimated', False))
     g_type = payload.get('grouping_type', 'time_of_day')
 
     conn = ta.init_db()
@@ -2585,7 +2612,7 @@ def api_interactive_visual():
         with ta.interactive_filter_context(conn, users, start_date, end_date, filters):
             if vtype == 'polyline':
                 folder = 'polylines'
-                filename = ta.create_polyline(conn, api_token, usernames=users, start_date=start_date, end_date=end_date, lite_version=lite, creator_username=creator)
+                filename = ta.create_polyline(conn, api_token, usernames=users, start_date=start_date, end_date=end_date, lite_version=lite, creator_username=creator, hide_estimated=hide_estimated)
             elif vtype == 'stops_map':
                 folder = 'polylines'
                 filename = ta.create_stops_map(conn, usernames=users, start_date=start_date, end_date=end_date, lite_version=lite, creator_username=creator, include_inter=include_inter)
@@ -2812,10 +2839,13 @@ def api_interactive_status_polyline(status_id):
             try:
                 geom = json.loads(geom_str)
                 if isinstance(geom, dict) and geom.get('type') in ('LineString', 'MultiLineString') and geom.get('coordinates'):
-                    _set_cached_encoded_polyline(status_id, ta.encode_geojson_geometry(geom))
+                    est_map = ta.ensure_estimated_segments_computed(conn, [status_id])
+                    est_segs = est_map.get(status_id, [])
+                    _set_cached_encoded_polyline(status_id, ta.encode_geojson_geometry(geom), est_segs)
                     return jsonify({
                         'has_polyline': True,
                         'geometry': geom,
+                        'estimated_segments': est_segs,
                         'downloaded_now': downloaded_now
                     })
             except Exception:
@@ -2824,6 +2854,7 @@ def api_interactive_status_polyline(status_id):
         return jsonify({
             'has_polyline': False,
             'geometry': None,
+            'estimated_segments': [],
             'downloaded_now': downloaded_now
         })
     except Exception as e:
@@ -2953,19 +2984,23 @@ def api_interactive_map_polyline_geoms():
             continue
 
     if not req_ids:
-        return jsonify({'geoms': {}})
+        return jsonify({'geoms': {}, 'estimated': {}})
 
     geoms_out = {}
+    est_out = {}
     uncached = []
     for sid in req_ids:
         cached = _get_cached_encoded_polyline(sid)
         if cached is not None:
-            geoms_out[str(sid)] = cached
+            enc_lines, est_segs = cached
+            geoms_out[str(sid)] = enc_lines
+            if est_segs:
+                est_out[str(sid)] = est_segs
         else:
             uncached.append(sid)
 
     if not uncached:
-        return jsonify({'geoms': geoms_out})
+        return jsonify({'geoms': geoms_out, 'estimated': est_out})
 
     conn = ta.init_db()
     try:
@@ -2988,16 +3023,22 @@ def api_interactive_map_polyline_geoms():
                     for sid in missing_in_db:
                         db_geoms[sid] = fetched.get(sid, "")
 
+        ids_to_check = [sid for sid in uncached if sid in db_geoms]
+        est_map = ta.ensure_estimated_segments_computed(conn, ids_to_check) if ids_to_check else {}
+
         for sid in uncached:
             if sid in db_geoms:
                 geom_str = db_geoms.get(sid, "")
                 encoded = ta.encode_geojson_geometry(geom_str) if geom_str else []
-                _set_cached_encoded_polyline(sid, encoded)
+                est_segs = est_map.get(sid, [])
+                _set_cached_encoded_polyline(sid, encoded, est_segs)
                 geoms_out[str(sid)] = encoded
+                if est_segs:
+                    est_out[str(sid)] = est_segs
             elif not db_only:
                 geoms_out[str(sid)] = []
 
-        return jsonify({'geoms': geoms_out})
+        return jsonify({'geoms': geoms_out, 'estimated': est_out})
     except Exception as e:
         ta.log_error(username=creator, error=e, context="api_interactive_map_polyline_geoms")
         return jsonify({'error': str(e)}), 500
@@ -3943,6 +3984,370 @@ def api_ai_chat():
         return jsonify({'success': False, 'error': 'Interner Serverfehler: ' + str(e)}), 500
     finally:
         conn.close()
+
+
+# ==========================================
+# SOCIAL-MEDIA RECAP STUDIO (/recap)
+# ==========================================
+
+def _recap_quick_dates() -> dict:
+    now = datetime.now()
+    cur_year = now.year
+    prev_year = cur_year - 1
+    german_months = [
+        'Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
+        'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'
+    ]
+    cur_month_name = german_months[now.month - 1]
+    prev_month_idx = 11 if now.month == 1 else now.month - 2
+    prev_month_name = german_months[prev_month_idx]
+    return {
+        'cur_year': cur_year,
+        'prev_year': prev_year,
+        'cur_month_name': cur_month_name,
+        'prev_month_name': prev_month_name,
+    }
+
+
+def _parse_recap_request_payload(payload: dict, creator: str) -> tuple[dict | None, str | None]:
+    if not isinstance(payload, dict):
+        return None, 'Ungültige JSON-Daten.'
+
+    raw_users = payload.get('users')
+    if isinstance(raw_users, str):
+        raw_users = [u.strip() for u in raw_users.split(',') if u.strip()]
+    elif isinstance(raw_users, list):
+        raw_users = [str(u).strip() for u in raw_users if str(u).strip()]
+    elif raw_users is None:
+        raw_users = [creator]
+    else:
+        return None, 'Feld "users" muss eine Liste oder Zeichenkette sein.'
+
+    clean_users = list(dict.fromkeys(raw_users))
+    if not clean_users:
+        clean_users = [creator]
+
+    if len(clean_users) > 4:
+        return None, 'Maximal 4 User pro Recap erlaubt.'
+
+    is_multi = len(clean_users) >= 2
+    default_design = 'bento_team_light' if is_multi else 'bento_light'
+    raw_design_id = payload.get('design_id')
+    if raw_design_id is None or str(raw_design_id).strip() == '':
+        design_id = default_design
+    else:
+        design_id = str(raw_design_id).strip()
+        if design_id not in ta.RECAP_DESIGNS:
+            return None, f"Unbekanntes Recap-Design: {design_id}"
+
+    if design_id == 'versus_battle' and len(clean_users) != 2:
+        return None, "Das Design 'versus_battle' ist nur für genau 2 User verfügbar."
+
+    slots = payload.get('slots')
+    if slots is not None and not isinstance(slots, dict):
+        return None, 'Feld "slots" muss ein JSON-Objekt sein.'
+
+    start_date = str(payload.get('start_date') or '').strip()
+    end_date = str(payload.get('end_date') or '').strip()
+    date_preset = str(payload.get('date_preset') or '').strip()
+
+    config = {
+        'design_id': design_id,
+        'slots': slots if isinstance(slots, dict) else None,
+        'include_via_stops': bool(payload.get('include_via_stops', False)),
+        'hide_home_stops': bool(payload.get('hide_home_stops', False)),
+        'hide_username': bool(payload.get('hide_username', False)),
+        'custom_display_name': str(payload.get('custom_display_name') or '').strip()[:60],
+        'custom_subtitle': str(payload.get('custom_subtitle') or '').strip()[:100],
+    }
+
+    return {
+        'users': clean_users,
+        'start_date': start_date,
+        'end_date': end_date,
+        'date_preset': date_preset,
+        'config': config,
+        'all_design_slots': payload.get('all_design_slots') if isinstance(payload.get('all_design_slots'), dict) else None,
+    }, None
+
+
+def _persist_recap_state(
+    conn: sqlite3.Connection,
+    username: str,
+    parsed: dict,
+    resolved_design_id: str,
+) -> dict:
+    existing = ta.get_user_recap_settings(conn, username)
+    last_state = dict(existing.get('last_state') or {})
+    design_slots = dict(existing.get('design_slots') or {})
+
+    users = parsed['users']
+    cfg = parsed['config']
+    last_state['users'] = users
+    if len(users) >= 2:
+        last_state['design_multi'] = resolved_design_id
+    else:
+        last_state['design_single'] = resolved_design_id
+    if parsed['date_preset']:
+        last_state['date_preset'] = parsed['date_preset']
+    last_state['start_date'] = parsed['start_date']
+    last_state['end_date'] = parsed['end_date']
+    last_state['include_via_stops'] = bool(cfg.get('include_via_stops', False))
+    last_state['hide_home_stops'] = bool(cfg.get('hide_home_stops', False))
+    last_state['hide_username'] = bool(cfg.get('hide_username', False))
+    last_state['custom_display_name'] = cfg.get('custom_display_name', '')
+    last_state['custom_subtitle'] = cfg.get('custom_subtitle', '')
+
+    if isinstance(parsed.get('all_design_slots'), dict):
+        for did, d_slots in parsed['all_design_slots'].items():
+            if did in ta.RECAP_DESIGNS and isinstance(d_slots, dict):
+                design_slots[did] = d_slots
+    if isinstance(cfg.get('slots'), dict):
+        design_slots[resolved_design_id] = cfg['slots']
+
+    return ta.save_user_recap_settings(conn, username, {
+        'last_state': last_state,
+        'design_slots': design_slots,
+    })
+
+
+@app.route('/recap')
+def recap_page():
+    if 'username' not in session:
+        return redirect(url_for('login'))
+    username = session['username']
+
+    conn = ta.init_db()
+    try:
+        available_users = get_suggested_users(conn, username)
+        current_recap_settings = ta.get_user_recap_settings(conn, username)
+    finally:
+        conn.close()
+
+    users_param = request.args.get('users', '').strip()
+    start_param = request.args.get('start', '').strip()
+    end_param = request.args.get('end', '').strip()
+
+    url_users = []
+    if users_param:
+        url_users = list(dict.fromkeys(u.strip() for u in users_param.split(',') if u.strip()))[:4]
+        for u in url_users:
+            if u not in available_users:
+                available_users.append(u)
+
+    saved_users = (current_recap_settings.get('last_state') or {}).get('users') or [username]
+    for u in saved_users:
+        if u and u not in available_users:
+            available_users.append(u)
+
+    initial_url_params = {
+        'has_override': bool(url_users or start_param or end_param),
+        'users': url_users,
+        'start_date': start_param,
+        'end_date': end_param,
+    }
+
+    return render_template(
+        'recap.html',
+        username=username,
+        available_users=available_users,
+        current_recap_settings=current_recap_settings,
+        default_recap_settings=ta.get_default_recap_settings(username),
+        recap_designs=ta.RECAP_DESIGNS,
+        recap_design_partners=ta.RECAP_DESIGN_PARTNERS,
+        recap_catalog=ta.RECAP_CATALOG,
+        default_design_slots=ta.DEFAULT_DESIGN_SLOTS,
+        quick_dates=_recap_quick_dates(),
+        initial_url_params=initial_url_params,
+    )
+
+
+@app.route('/api/recap/preview', methods=['POST'])
+def api_recap_preview():
+    if 'username' not in session:
+        return jsonify({'success': False, 'error': 'Nicht eingeloggt'}), 401
+    username = session['username']
+
+    payload = request.get_json(silent=True) or {}
+    parsed, err = _parse_recap_request_payload(payload, username)
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
+
+    conn = ta.init_db()
+    try:
+        # Falls slots nicht explizit übergeben wurden, gespeicherte Slots für das effektive Design laden
+        saved = ta.get_user_recap_settings(conn, username)
+        cfg = dict(parsed['config'])
+        if cfg.get('slots') is None:
+            eff_did = cfg['design_id']
+            d_meta = ta.RECAP_DESIGNS.get(eff_did, {})
+            is_multi = len(parsed['users']) >= 2
+            if (is_multi and d_meta.get('mode') == 'single') or (not is_multi and d_meta.get('mode') == 'multi'):
+                partner = d_meta.get('partner', 'bento_team_light' if is_multi else 'bento_light')
+                if partner == 'versus_battle' and len(parsed['users']) != 2:
+                    partner = 'bento_team_light'
+                eff_did = partner
+            cfg['slots'] = (saved.get('design_slots') or {}).get(eff_did) or ta.DEFAULT_DESIGN_SLOTS.get(eff_did, {})
+
+        res = ta.render_recap_image(
+            conn=conn,
+            creator=username,
+            usernames=parsed['users'],
+            start_date=parsed['start_date'],
+            end_date=parsed['end_date'],
+            config=cfg,
+            save_to_disk=False,
+        )
+
+        buf = io.BytesIO()
+        res['image'].save(buf, format='PNG', optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode('ascii')
+
+        if payload.get('persist', True):
+            cfg['slots'] = cfg.get('slots') or {}
+            parsed['config'] = cfg
+            _persist_recap_state(conn, username, parsed, res['design_id'])
+
+        return jsonify({
+            'success': True,
+            'image_data_url': f'data:image/png;base64,{b64}',
+            'design_id': res['design_id'],
+            'hotspots': res['hotspots'],
+            'effective_months': res['effective_months'],
+            'resolved_chart_type': res['resolved_chart_type'],
+            'period_label': res['period_label'],
+            'date_range_str': res['date_range_str'],
+            'users': res['users'],
+            'total_trips': res['total_trips'],
+        })
+    except ValueError as ve:
+        return jsonify({'success': False, 'error': str(ve)}), 400
+    except Exception as e:
+        ta.log_error(username=username, error=e, traceback_str=traceback.format_exc(), context='api_recap_preview', conn=conn)
+        return jsonify({'success': False, 'error': f'Fehler beim Rendern der Vorschau: {e}'}), 500
+    finally:
+        conn.close()
+
+
+@app.route('/api/recap/generate', methods=['POST'])
+def api_recap_generate():
+    if 'username' not in session:
+        return jsonify({'success': False, 'error': 'Nicht eingeloggt'}), 401
+    username = session['username']
+
+    payload = request.get_json(silent=True) or {}
+    parsed, err = _parse_recap_request_payload(payload, username)
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
+
+    conn = ta.init_db()
+    try:
+        saved = ta.get_user_recap_settings(conn, username)
+        cfg = dict(parsed['config'])
+        if cfg.get('slots') is None:
+            eff_did = cfg['design_id']
+            d_meta = ta.RECAP_DESIGNS.get(eff_did, {})
+            is_multi = len(parsed['users']) >= 2
+            if (is_multi and d_meta.get('mode') == 'single') or (not is_multi and d_meta.get('mode') == 'multi'):
+                partner = d_meta.get('partner', 'bento_team_light' if is_multi else 'bento_light')
+                if partner == 'versus_battle' and len(parsed['users']) != 2:
+                    partner = 'bento_team_light'
+                eff_did = partner
+            cfg['slots'] = (saved.get('design_slots') or {}).get(eff_did) or ta.DEFAULT_DESIGN_SLOTS.get(eff_did, {})
+
+        res = ta.render_recap_image(
+            conn=conn,
+            creator=username,
+            usernames=parsed['users'],
+            start_date=parsed['start_date'],
+            end_date=parsed['end_date'],
+            config=cfg,
+            save_to_disk=True,
+        )
+
+        parsed['config'] = cfg
+        updated_settings = _persist_recap_state(conn, username, parsed, res['design_id'])
+
+        filename = res['filename']
+        return jsonify({
+            'success': True,
+            'filename': filename,
+            'view_url': url_for('handle_file', action='view', folder='recaps', filename=filename),
+            'download_url': url_for('handle_file', action='download', folder='recaps', filename=filename),
+            'design_id': res['design_id'],
+            'hotspots': res['hotspots'],
+            'effective_months': res['effective_months'],
+            'resolved_chart_type': res['resolved_chart_type'],
+            'period_label': res['period_label'],
+            'date_range_str': res['date_range_str'],
+            'users': res['users'],
+            'total_trips': res['total_trips'],
+            'settings': updated_settings,
+        })
+    except ValueError as ve:
+        return jsonify({'success': False, 'error': str(ve)}), 400
+    except Exception as e:
+        ta.log_error(username=username, error=e, traceback_str=traceback.format_exc(), context='api_recap_generate', conn=conn)
+        return jsonify({'success': False, 'error': f'Fehler beim Generieren des Recaps: {e}'}), 500
+    finally:
+        conn.close()
+
+
+@app.route('/api/recap/settings/save', methods=['POST'])
+def api_recap_settings_save():
+    if 'username' not in session:
+        return jsonify({'success': False, 'error': 'Nicht eingeloggt'}), 401
+    username = session['username']
+
+    data = request.get_json(silent=True)
+    if not data or not isinstance(data, dict):
+        return jsonify({'success': False, 'error': 'Ungültige JSON-Daten'}), 400
+
+    last_in = data.get('last_state')
+    if isinstance(last_in, dict) and isinstance(last_in.get('users'), list):
+        clean_u = list(dict.fromkeys(str(u).strip() for u in last_in['users'] if str(u).strip()))
+        if len(clean_u) > 4:
+            return jsonify({'success': False, 'error': 'Maximal 4 User pro Recap erlaubt.'}), 400
+
+    conn = ta.init_db()
+    try:
+        saved = ta.save_user_recap_settings(conn, username, data)
+        return jsonify({'success': True, 'settings': saved})
+    except Exception as e:
+        ta.log_error(username=username, error=e, context='api_recap_settings_save', conn=conn)
+        return jsonify({'success': False, 'error': str(e)}), 500
+    finally:
+        conn.close()
+
+
+@app.route('/api/recap/settings/reset', methods=['POST'])
+def api_recap_settings_reset():
+    if 'username' not in session:
+        return jsonify({'success': False, 'error': 'Nicht eingeloggt'}), 401
+    username = session['username']
+
+    data = request.get_json(silent=True) or {}
+    design_id = str(data.get('design_id') or '').strip()
+    scope = str(data.get('scope') or ('design' if design_id else 'all')).strip()
+
+    conn = ta.init_db()
+    try:
+        if scope == 'design' and design_id in ta.DEFAULT_DESIGN_SLOTS:
+            current = ta.get_user_recap_settings(conn, username)
+            slots = dict(current.get('design_slots') or {})
+            slots[design_id] = json.loads(json.dumps(ta.DEFAULT_DESIGN_SLOTS[design_id]))
+            current['design_slots'] = slots
+            saved = ta.save_user_recap_settings(conn, username, current)
+        else:
+            defaults = ta.get_default_recap_settings(username)
+            saved = ta.save_user_recap_settings(conn, username, defaults)
+        return jsonify({'success': True, 'settings': saved})
+    except Exception as e:
+        ta.log_error(username=username, error=e, context='api_recap_settings_reset', conn=conn)
+        return jsonify({'success': False, 'error': str(e)}), 500
+    finally:
+        conn.close()
+
 
 #tee_beutel
 

@@ -793,6 +793,7 @@
         </div>
         <div class="top-nav">
             <a href="/" class="btn btn-outline" title="Zur Startseite">🏠 Start</a>
+            <a href="/recap" class="btn btn-outline" onclick="return openInRecapStudio(event)" title="Auswahl im Social-Media Recap Studio öffnen" style="border-color:#d63384; color:#d63384;">📸 Recap</a>
             <a href="/ai" class="btn btn-outline" title="Zum KI-Assistenten" style="border-color:#6f42c1; color:#6f42c1;">🤖 KI-Assistent</a>
             <a href="/dashboard" class="btn btn-outline">📊 Dashboard</a>
             <a href="/settings" class="btn btn-outline">⚙️ Baukasten</a>
@@ -1140,6 +1141,7 @@
                 </label>
                 <label><input type="checkbox" id="polyRailwayOverlay" onchange="updatePolylineBasemap()"> OpenRailwayMap Overlay</label>
                 <label title="Bei jedem Filterwechsel automatisch auf die Strecken zoomen"><input type="checkbox" id="polyAutoZoom"> Auto-Zoom</label>
+                <label title="Blendet direkte Luftlinien zwischen zwei aufeinanderfolgenden Halten ohne Stützpunkte dazwischen aus"><input type="checkbox" id="polyHideEstimated" onchange="rerenderPolylineFromState()"> Geschätzte Abschnitte ausblenden</label>
             </div>
             <div class="native-map-wrapper" id="polylineMapWrapper">
                 <div class="native-map-canvas" id="polylineMapCanvas"></div>
@@ -3492,6 +3494,7 @@
     // GEMEINSAME KARTEN-INFRASTRUKTUR (CACHES, FULLSCREEN, EXPORT)
     // ==========================================
     window.polylineGeomCache = window.polylineGeomCache || new Map();
+    window.polylineEstCache = window.polylineEstCache || new Map();
 
     function createLruCache(maxSize = 15) {
         const map = new Map();
@@ -3538,6 +3541,10 @@
         stopsDataCache.clear();
         if (evictStatusId !== null && evictStatusId !== undefined) {
             window.polylineGeomCache.delete(Number(evictStatusId));
+            window.polylineEstCache.delete(Number(evictStatusId));
+        } else {
+            window.polylineGeomCache.clear();
+            window.polylineEstCache.clear();
         }
     }
 
@@ -3615,7 +3622,9 @@
             filters: activeFilters,
             lite_version: false
         };
-        if (visualType === 'stops_map') {
+        if (visualType === 'polyline') {
+            payload.hide_estimated = Boolean(document.getElementById('polyHideEstimated')?.checked);
+        } else if (visualType === 'stops_map') {
             payload.include_inter = Boolean(document.getElementById('stopsIncludeInter')?.checked);
         }
         fetch('/api/interactive/visual', {
@@ -3721,7 +3730,7 @@
         const workerCode = `
             self.onmessage = function(e) {
                 const t0 = performance.now();
-                const { jobId, trips, geomsByIdx } = e.data;
+                const { jobId, trips, geomsByIdx, estByIdx, hideEstimated } = e.data;
                 const LON_SPAN = 36000001;
                 const LAT_OFF = 9000000;
                 const LON_OFF = 18000000;
@@ -3732,30 +3741,56 @@
                 let minLatE5 = 999999999, maxLatE5 = -999999999;
                 let minLonE5 = 999999999, maxLonE5 = -999999999;
                 let rawSegCount = 0;
+                let hiddenEstSegCount = 0;
 
                 for (let tIdx = 0; tIdx < trips.length; tIdx++) {
                     const lines = geomsByIdx[tIdx];
                     if (!lines || lines.length === 0) continue;
+                    const tripEst = (hideEstimated && estByIdx) ? estByIdx[tIdx] : null;
                     for (let lIdx = 0; lIdx < lines.length; lIdx++) {
                         const arr = lines[lIdx];
                         const nPts = arr.length >> 1;
                         if (nPts < 2) continue;
+                        const estLine = (tripEst && lIdx < tripEst.length && tripEst[lIdx] && tripEst[lIdx].length > 0)
+                            ? tripEst[lIdx]
+                            : null;
+                        let estPtr = 0;
+
                         let prevLat = arr[0], prevLon = arr[1];
-                        if (prevLat < minLatE5) minLatE5 = prevLat;
-                        if (prevLat > maxLatE5) maxLatE5 = prevLat;
-                        if (prevLon < minLonE5) minLonE5 = prevLon;
-                        if (prevLon > maxLonE5) maxLonE5 = prevLon;
                         let prevId = (prevLat + LAT_OFF) * LON_SPAN + (prevLon + LON_OFF);
 
                         for (let p = 1; p < nPts; p++) {
+                            const segIdx = p - 1;
+                            let isEst = false;
+                            if (estLine) {
+                                while (estPtr < estLine.length && estLine[estPtr] < segIdx) estPtr++;
+                                if (estPtr < estLine.length && estLine[estPtr] === segIdx) {
+                                    isEst = true;
+                                    estPtr++;
+                                }
+                            }
+
                             const curLat = arr[p << 1];
                             const curLon = arr[(p << 1) + 1];
+                            const curId = (curLat + LAT_OFF) * LON_SPAN + (curLon + LON_OFF);
+                            if (curId === prevId) continue;
+
+                            if (hideEstimated && isEst) {
+                                hiddenEstSegCount++;
+                                prevLat = curLat;
+                                prevLon = curLon;
+                                prevId = curId;
+                                continue;
+                            }
+
+                            if (prevLat < minLatE5) minLatE5 = prevLat;
+                            if (prevLat > maxLatE5) maxLatE5 = prevLat;
+                            if (prevLon < minLonE5) minLonE5 = prevLon;
+                            if (prevLon > maxLonE5) maxLonE5 = prevLon;
                             if (curLat < minLatE5) minLatE5 = curLat;
                             if (curLat > maxLatE5) maxLatE5 = curLat;
                             if (curLon < minLonE5) minLonE5 = curLon;
                             if (curLon > maxLonE5) maxLonE5 = curLon;
-                            const curId = (curLat + LAT_OFF) * LON_SPAN + (curLon + LON_OFF);
-                            if (curId === prevId) continue;
 
                             const a = prevId < curId ? prevId : curId;
                             const b = prevId < curId ? curId : prevId;
@@ -3769,6 +3804,8 @@
                             } else if (list[list.length - 1] !== tIdx) {
                                 list.push(tIdx);
                             }
+                            prevLat = curLat;
+                            prevLon = curLon;
                             prevId = curId;
                         }
                     }
@@ -3818,6 +3855,7 @@
                         used[firstEdge.idx] = 1;
                         const chain = [decodePt(startNode), decodePt(firstEdge.to)];
                         let cur = firstEdge.to;
+
                         while (true) {
                             const neighbors = adj.get(cur);
                             if (!neighbors || neighbors.length !== 2) break;
@@ -3904,6 +3942,7 @@
                     bounds,
                     rawSegCount,
                     totalChains,
+                    hiddenEstSegCount,
                     elapsedMs: Math.round(performance.now() - t0)
                 });
             };
@@ -4086,6 +4125,7 @@
         const gData = await res.json();
         if (gData.error) throw new Error(gData.error);
         const geomsObj = gData.geoms || {};
+        const estObj = gData.estimated || {};
         for (const [sidStr, encList] of Object.entries(geomsObj)) {
             const sid = Number(sidStr);
             const decoded = [];
@@ -4094,6 +4134,7 @@
                 if (arr.length >= 4) decoded.push(arr);
             }
             window.polylineGeomCache.set(sid, decoded);
+            window.polylineEstCache.set(sid, estObj[sidStr] || null);
         }
     }
 
@@ -4126,7 +4167,7 @@
                         if (polylineCurrentMeta && Array.isArray(polylineCurrentMeta.trips)) {
                             const uncachedIds = polylineCurrentMeta.trips
                                 .map(t => t.id)
-                                .filter(id => !window.polylineGeomCache.has(id));
+                                .filter(id => !window.polylineGeomCache.has(id) || !window.polylineEstCache.has(id));
                             if (uncachedIds.length > 0) {
                                 try {
                                     await fetchAndCacheDbOnlyPolylines(uncachedIds);
@@ -4234,7 +4275,7 @@
         const missingClientIds = [];
         for (let i = 0; i < trips.length; i++) {
             const sid = trips[i].id;
-            if (!window.polylineGeomCache.has(sid)) {
+            if (!window.polylineGeomCache.has(sid) || !window.polylineEstCache.has(sid)) {
                 missingClientIds.push(sid);
             }
         }
@@ -4292,6 +4333,7 @@
         if (!polylineMap || !polylineCurrentMeta) return;
         const meta = polylineCurrentMeta;
         const colorMode = document.getElementById('polyColorMode').value;
+        const hideEstimated = Boolean(document.getElementById('polyHideEstimated')?.checked);
         updatePolylineLegend(meta, colorMode);
 
         const trips = meta.trips || [];
@@ -4302,6 +4344,7 @@
 
         const workerTrips = new Array(trips.length);
         const geomsByIdx = new Array(trips.length);
+        const estByIdx = new Array(trips.length);
         let withGeomCount = 0;
 
         for (let i = 0; i < trips.length; i++) {
@@ -4317,6 +4360,7 @@
             workerTrips[i] = { color: col };
             const cachedLines = window.polylineGeomCache.get(t.id) || [];
             geomsByIdx[i] = cachedLines;
+            estByIdx[i] = window.polylineEstCache.get(t.id) || null;
             if (cachedLines.length > 0) withGeomCount++;
         }
 
@@ -4337,11 +4381,11 @@
         polylineWorkerJobId++;
         const jobId = polylineWorkerJobId;
         setPolylineLoading(true, 'Optimiere Strecken-Ketten...');
-        getPolylineWorker().postMessage({ jobId, trips: workerTrips, geomsByIdx });
+        getPolylineWorker().postMessage({ jobId, trips: workerTrips, geomsByIdx, estByIdx, hideEstimated });
     }
 
     function handlePolylineWorkerResult(e) {
-        const { jobId, groups, bounds, rawSegCount, totalChains, elapsedMs } = e.data;
+        const { jobId, groups, bounds, rawSegCount, totalChains, hiddenEstSegCount, elapsedMs } = e.data;
         if (jobId !== polylineWorkerJobId || !polylineMap || !polylineCurrentMeta) return;
 
         const tRender0 = performance.now();
@@ -4406,11 +4450,15 @@
         const totalMs = elapsedMs + Math.round(performance.now() - tRender0);
         setPolylineLoading(false);
         const pendingCount = (polylineCurrentMeta.missing_db_ids || []).length;
+        const hideEstimated = Boolean(document.getElementById('polyHideEstimated')?.checked);
+        const estHiddenHtml = hideEstimated
+            ? ` • <b>${hiddenEstSegCount || 0}</b> geschätzte Abschnitte ausgeblendet`
+            : '';
         const extraBg = (pendingCount > 0 && polylineDownloadTaskId)
             ? ` • ⏳ <b>${pendingCount}</b> weitere werden im Hintergrund geladen`
             : '';
         setPolylineStatusBanner(
-            `✅ <b>${trips.length}</b> Fahrten • <b>${totalChains}</b> Ketten (aus ${rawSegCount} Segmenten) in <b>${totalMs} ms</b>${extraBg}`
+            `✅ <b>${trips.length}</b> Fahrten • <b>${totalChains}</b> Ketten (aus ${rawSegCount} Segmenten) in <b>${totalMs} ms</b>${estHiddenHtml}${extraBg}`
         );
     }
 
@@ -5293,27 +5341,120 @@
                 overlays[`Vor-/Nachlauf-Halte (${beforeAfterStops.length})`] = vorNachLayer;
             }
 
-            L.control.layers({ 'OpenStreetMap': osm }, overlays, { position: 'topright' }).addTo(map);
-
             const fitTargetBounds = L.latLngBounds([]);
             let hasGeometryDrawn = false;
 
             if (pData && pData.has_polyline && pData.geometry) {
-                const geoLayer = L.geoJSON(pData.geometry, {
-                    style: {
-                        color: routeColor,
-                        weight: 5,
-                        opacity: 0.92
+                const estLists = Array.isArray(pData.estimated_segments) ? pData.estimated_segments : [];
+                const hasEstSegs = estLists.some(arr => Array.isArray(arr) && arr.length > 0);
+
+                if (hasEstSegs) {
+                    const geom = pData.geometry;
+                    const lines = geom.type === 'LineString'
+                        ? [geom.coordinates || []]
+                        : (geom.type === 'MultiLineString' ? (geom.coordinates || []) : []);
+                    const realChains = [];
+                    const estimatedChains = [];
+
+                    lines.forEach((line, lIdx) => {
+                        if (!Array.isArray(line) || line.length < 2) return;
+                        const estSet = new Set(Array.isArray(estLists[lIdx]) ? estLists[lIdx] : []);
+                        let currentReal = null;
+                        for (let k = 0; k < line.length - 1; k++) {
+                            const p1 = line[k];
+                            const p2 = line[k + 1];
+                            if (!p1 || !p2 || p1.length < 2 || p2.length < 2) continue;
+                            if (estSet.has(k)) {
+                                if (currentReal && currentReal.length >= 2) {
+                                    realChains.push(currentReal);
+                                }
+                                currentReal = null;
+                                estimatedChains.push([p1, p2]);
+                            } else {
+                                if (!currentReal) {
+                                    currentReal = [p1, p2];
+                                } else {
+                                    currentReal.push(p2);
+                                }
+                            }
+                        }
+                        if (currentReal && currentReal.length >= 2) {
+                            realChains.push(currentReal);
+                        }
+                    });
+
+                    if (realChains.length > 0) {
+                        const realLayer = L.geoJSON({
+                            type: 'MultiLineString',
+                            coordinates: realChains
+                        }, {
+                            style: {
+                                color: routeColor,
+                                weight: 5,
+                                opacity: 0.92
+                            }
+                        }).addTo(map);
+                        try {
+                            const rb = realLayer.getBounds();
+                            if (rb.isValid()) {
+                                fitTargetBounds.extend(rb);
+                                hasGeometryDrawn = true;
+                            }
+                        } catch (e) {}
                     }
-                }).addTo(map);
-                try {
-                    const gb = geoLayer.getBounds();
-                    if (gb.isValid()) {
-                        fitTargetBounds.extend(gb);
-                        hasGeometryDrawn = true;
+
+                    if (estimatedChains.length > 0) {
+                        const estimatedFc = {
+                            type: 'FeatureCollection',
+                            features: estimatedChains.map(pair => ({
+                                type: 'Feature',
+                                geometry: { type: 'LineString', coordinates: pair },
+                                properties: {}
+                            }))
+                        };
+                        const estimatedLayer = L.geoJSON(estimatedFc, {
+                            style: {
+                                color: routeColor,
+                                weight: 4,
+                                opacity: 0.65,
+                                dashArray: '6, 8'
+                            },
+                            onEachFeature: (feature, layer) => {
+                                layer.bindTooltip('Geschätzter Abschnitt (ohne Zwischenpunkte)', { sticky: true });
+                            }
+                        });
+                        overlays['Geschätzte Abschnitte (' + estimatedChains.length + ')'] = estimatedLayer;
+                        const hideEstMain = Boolean(document.getElementById('polyHideEstimated')?.checked);
+                        if (!hideEstMain) {
+                            estimatedLayer.addTo(map);
+                        }
+                        try {
+                            const eb = estimatedLayer.getBounds();
+                            if (eb.isValid()) {
+                                fitTargetBounds.extend(eb);
+                                hasGeometryDrawn = true;
+                            }
+                        } catch (e) {}
                     }
-                } catch (e) {}
+                } else {
+                    const geoLayer = L.geoJSON(pData.geometry, {
+                        style: {
+                            color: routeColor,
+                            weight: 5,
+                            opacity: 0.92
+                        }
+                    }).addTo(map);
+                    try {
+                        const gb = geoLayer.getBounds();
+                        if (gb.isValid()) {
+                            fitTargetBounds.extend(gb);
+                            hasGeometryDrawn = true;
+                        }
+                    } catch (e) {}
+                }
             }
+
+            L.control.layers({ 'OpenStreetMap': osm }, overlays, { position: 'topright' }).addTo(map);
 
             const oLat = isValidInspectorCoord(journey.originLat, journey.originLon)
                 ? Number(journey.originLat)
@@ -5881,6 +6022,20 @@
             clearInteractiveMapCaches();
             reloadCurrentModule();
         });
+    }
+
+    function openInRecapStudio(event) {
+        if (event) event.preventDefault();
+        const users = getSelectedUsers().slice(0, 4);
+        const start = document.getElementById('startDate')?.value || '';
+        const end = document.getElementById('endDate')?.value || '';
+        const params = new URLSearchParams();
+        if (users.length > 0) params.set('users', users.join(','));
+        if (start) params.set('start', start);
+        if (end) params.set('end', end);
+        const q = params.toString();
+        window.location.href = '/recap' + (q ? '?' + q : '');
+        return false;
     }
 
     function escapeHtml(str) {

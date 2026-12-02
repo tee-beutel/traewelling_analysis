@@ -1,0 +1,1511 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>📸 Social-Media Recap Studio - Träwelling</title>
+    <link href="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/css/tom-select.default.min.css" rel="stylesheet">
+    <style>
+        :root {
+            --primary: #004488;
+            --primary-hover: #003366;
+            --bg-body: #f4f7f6;
+            --bg-card: #ffffff;
+            --text-main: #333333;
+            --text-muted: #666666;
+            --border-color: #dce4ec;
+            --success: #28a745;
+            --accent: #e63900;
+            --danger: #dc3545;
+        }
+        * { box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: var(--bg-body);
+            color: var(--text-main);
+            margin: 0;
+            padding: 16px;
+        }
+        .container { max-width: 1460px; margin: 0 auto; }
+
+        /* Top Bar */
+        .top-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+            background: white;
+            padding: 14px 20px;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.06);
+            margin-bottom: 16px;
+            border-bottom: 3px solid var(--primary);
+        }
+        .top-bar h1 { margin: 0; font-size: 20px; color: var(--primary); display: flex; align-items: center; gap: 8px; }
+        .top-nav { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 8px 14px;
+            background-color: var(--primary);
+            color: white;
+            text-decoration: none;
+            border-radius: 6px;
+            font-weight: 600;
+            font-size: 13.5px;
+            border: none;
+            cursor: pointer;
+            transition: background 0.15s, opacity 0.15s;
+        }
+        .btn:hover:not(:disabled) { background-color: var(--primary-hover); }
+        .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+        .btn-outline { background: white; color: var(--primary); border: 1.5px solid var(--primary); }
+        .btn-outline:hover:not(:disabled) { background: #eef5fa; }
+        .btn-secondary { background: #6c757d; color: white; }
+        .btn-secondary:hover:not(:disabled) { background: #5a6268; }
+        .btn-success { background: var(--success); color: white; }
+        .btn-success:hover:not(:disabled) { background: #218838; }
+        .btn-accent { background: var(--accent); color: white; }
+        .btn-accent:hover:not(:disabled) { background: #c43000; }
+        .btn-sm { padding: 6px 10px; font-size: 12.5px; }
+
+        /* 2-Column Studio Grid */
+        .studio-grid {
+            display: grid;
+            grid-template-columns: 420px minmax(0, 1fr);
+            gap: 18px;
+            align-items: start;
+        }
+        @media (max-width: 960px) {
+            .studio-grid { grid-template-columns: 1fr; }
+        }
+
+        .card {
+            background: white;
+            border-radius: 10px;
+            padding: 18px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.06);
+            border: 1px solid var(--border-color);
+        }
+
+        .section-block {
+            padding-bottom: 16px;
+            margin-bottom: 16px;
+            border-bottom: 1px solid #edf2f7;
+        }
+        .section-block:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: none; }
+        .section-title {
+            font-size: 13px;
+            font-weight: 700;
+            color: var(--primary);
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
+            margin: 0 0 10px 0;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .mode-pill {
+            font-size: 11px;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: #eef5fa;
+            color: var(--primary);
+            text-transform: none;
+            letter-spacing: 0;
+        }
+
+        .form-control {
+            width: 100%;
+            padding: 8px 10px;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            font-size: 13.5px;
+            font-family: inherit;
+            background: white;
+        }
+        .form-control:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 2px rgba(0,68,136,0.12); }
+
+        .date-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+        .date-quick-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+        .date-pill {
+            padding: 4px 9px;
+            font-size: 12px;
+            background: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            border-radius: 999px;
+            cursor: pointer;
+            font-weight: 600;
+            color: #334155;
+            transition: all 0.15s;
+        }
+        .date-pill:hover { background: #e2e8f0; }
+        .date-pill.active { background: var(--primary); color: white; border-color: var(--primary); }
+
+        /* Design Gallery */
+        .design-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 8px;
+        }
+        .design-card {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 10px 12px;
+            border: 1.5px solid #dce4ec;
+            border-radius: 8px;
+            background: #f8fafc;
+            cursor: pointer;
+            text-align: left;
+            transition: all 0.15s;
+            width: 100%;
+        }
+        .design-card:hover:not(:disabled) { border-color: var(--primary); background: #eef5fa; }
+        .design-card.active {
+            border-color: var(--primary);
+            background: #e6f0fa;
+            box-shadow: 0 0 0 2px rgba(0,68,136,0.15);
+        }
+        .design-card:disabled {
+            opacity: 0.48;
+            cursor: not-allowed;
+            background: #f1f5f9;
+        }
+        .design-name { font-weight: 700; font-size: 13.5px; color: #1e293b; }
+        .design-desc { font-size: 11.5px; color: #64748b; margin-top: 2px; }
+        .design-badge {
+            flex-shrink: 0;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 3px 7px;
+            border-radius: 5px;
+            background: white;
+            border: 1px solid #cbd5e1;
+            color: #334155;
+        }
+
+        /* Toggles */
+        .toggle-item {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            font-size: 13px;
+            margin-bottom: 8px;
+            cursor: pointer;
+            color: #334155;
+        }
+        .toggle-item input { margin-top: 2px; width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; }
+        .input-pair { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 8px; }
+        .field-label { display: block; font-size: 12px; font-weight: 600; color: #475569; margin-bottom: 3px; }
+
+        /* Preview Stage & Hotspots */
+        .preview-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+        .preview-hint {
+            background: #eef5fa;
+            border-left: 4px solid var(--primary);
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-size: 12.5px;
+            color: #1e3a5f;
+            margin-bottom: 12px;
+        }
+        .preview-stage-wrap {
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            background: #e9eff5;
+            border-radius: 10px;
+            padding: 14px;
+            min-height: 460px;
+            border: 1px solid #d5e0eb;
+        }
+        .preview-stage {
+            position: relative;
+            display: inline-block;
+            max-width: 100%;
+            line-height: 0;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+        }
+        #recapPreviewImg {
+            display: block;
+            max-width: 100%;
+            max-height: 78vh;
+            width: auto;
+            height: auto;
+            user-select: none;
+        }
+        .hotspot-layer {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+        }
+        .hotspot-layer.active { pointer-events: auto; }
+        .recap-hotspot {
+            position: absolute;
+            border: 2px dashed rgba(255, 255, 255, 0.0);
+            border-radius: 8px;
+            cursor: pointer;
+            transition: background 0.14s, border-color 0.14s, box-shadow 0.14s;
+            background: transparent;
+            padding: 0;
+        }
+        .hotspot-layer.active .recap-hotspot:hover,
+        .hotspot-layer.active .recap-hotspot:focus-visible {
+            border-color: #38bdf8;
+            background: rgba(56, 189, 248, 0.16);
+            box-shadow: 0 0 0 2px rgba(0, 68, 136, 0.45);
+            outline: none;
+        }
+        .hotspot-badge {
+            position: absolute;
+            top: 6px;
+            right: 6px;
+            background: rgba(15, 23, 42, 0.88);
+            color: #ffffff;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 3px 8px;
+            border-radius: 999px;
+            line-height: 1.3;
+            opacity: 0;
+            transform: translateY(-2px);
+            transition: opacity 0.14s, transform 0.14s;
+            pointer-events: none;
+            white-space: nowrap;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+        }
+        .hotspot-layer.active .recap-hotspot:hover .hotspot-badge,
+        .hotspot-layer.active .recap-hotspot:focus-visible .hotspot-badge {
+            opacity: 1;
+            transform: translateY(0);
+        }
+        @media (hover: none) {
+            .hotspot-layer.active .recap-hotspot {
+                border-color: rgba(56, 189, 248, 0.42);
+            }
+            .hotspot-layer.active .hotspot-badge {
+                opacity: 0.88;
+                font-size: 10px;
+                padding: 2px 6px;
+            }
+        }
+
+        .preview-spinner {
+            position: absolute;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.55);
+            backdrop-filter: blur(2px);
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            gap: 10px;
+            font-size: 14px;
+            font-weight: 600;
+            line-height: 1.4;
+            z-index: 20;
+        }
+        .preview-spinner.active { display: flex; }
+        .spinner-ring {
+            width: 36px;
+            height: 36px;
+            border: 4px solid rgba(255,255,255,0.3);
+            border-top-color: #38bdf8;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        .status-toast {
+            display: none;
+            margin-top: 12px;
+            padding: 10px 14px;
+            border-radius: 8px;
+            font-size: 13px;
+            line-height: 1.45;
+        }
+        .status-toast.success { display: block; background: #e8f5e9; border: 1px solid #a5d6a7; color: #1b5e20; }
+        .status-toast.error { display: block; background: #fdecea; border: 1px solid #f5c6cb; color: #721c24; }
+        .status-toast.info { display: block; background: #eef5fa; border: 1px solid #bdd7ee; color: #004488; }
+
+        /* Slot Editor Popover / Bottom-Sheet */
+        .popover-backdrop {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.35);
+            z-index: 2400;
+        }
+        .popover-backdrop.active { display: block; }
+        .slot-popover {
+            display: none;
+            position: fixed;
+            z-index: 2500;
+            width: 360px;
+            max-width: calc(100vw - 24px);
+            background: white;
+            border-radius: 12px;
+            box-shadow: 0 18px 48px rgba(15, 23, 42, 0.28);
+            border: 1px solid #cbd5e1;
+            overflow: hidden;
+        }
+        .slot-popover.active { display: block; }
+        .slot-popover-hdr {
+            background: var(--primary);
+            color: white;
+            padding: 11px 14px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-weight: 700;
+            font-size: 14px;
+        }
+        .slot-popover-body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+        .slot-popover-ftr {
+            padding: 10px 14px;
+            background: #f8fafc;
+            border-top: 1px solid #e2e8f0;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }
+        .kind-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+        .kind-tab {
+            padding: 6px 10px;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            background: #f8fafc;
+            font-size: 12.5px;
+            font-weight: 700;
+            cursor: pointer;
+            color: #475569;
+        }
+        .kind-tab.active { background: var(--primary); color: white; border-color: var(--primary); }
+
+        @media (max-width: 768px) {
+            .slot-popover {
+                left: 0 !important;
+                right: 0 !important;
+                bottom: 0 !important;
+                top: auto !important;
+                width: 100% !important;
+                max-width: 100% !important;
+                border-radius: 16px 16px 0 0;
+            }
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="top-bar">
+        <div>
+            <h1>📸 Social-Media Recap Studio</h1>
+            <div style="font-size: 12.5px; color: #666; margin-top: 2px;">
+                Erstelle teilbare Reise-Grafiken für 1–4 User und passe jeden Bereich per Klick direkt im Vorschaubild an.
+            </div>
+        </div>
+        <div class="top-nav">
+            <a href="/" class="btn btn-outline">🏠 Start</a>
+            <a href="/interactive" class="btn btn-outline">🔍 Interaktiv</a>
+            <a href="/dashboard" class="btn btn-outline">📊 Dashboard</a>
+            <a href="/settings" class="btn btn-outline">⚙️ Baukasten</a>
+            <a href="/ai" class="btn btn-outline" style="border-color:#6f42c1; color:#6f42c1;">🤖 KI-Assistent</a>
+            <button type="button" class="btn btn-secondary" onclick="triggerDbSync()" id="syncBtn">🔄 Neuste Fahrten laden</button>
+        </div>
+    </div>
+
+    {% include 'sync_widget.html' %}
+
+    <div class="studio-grid">
+        <!-- LINKE SPALTE: KONFIGURATION -->
+        <div class="card">
+            <div class="section-block">
+                <div class="section-title">
+                    <span>1. User-Auswahl (Max. 4)</span>
+                    <span class="mode-pill" id="userCountBadge">1 User · Einzel-Recap</span>
+                </div>
+                <select id="recapUserSelect" multiple placeholder="User auswählen oder eintippen (max. 4)...">
+                    {% for u in available_users %}
+                        <option value="{{ u }}">{{ u }}{% if u == username %} (Du){% endif %}</option>
+                    {% endfor %}
+                </select>
+                <div style="font-size: 11.5px; color: #64748b; margin-top: 5px;">
+                    1 User = Einzel-Designs · 2 User = Duo inkl. Versus · 2–4 User = Team-Designs. Nur sichtbare Fahrten werden ausgewertet.
+                </div>
+            </div>
+
+            <div class="section-block">
+                <div class="section-title">
+                    <span>2. Zeitraum</span>
+                    <span class="mode-pill" id="chartSpanHint">Auto-Chart</span>
+                </div>
+                <div class="date-row">
+                    <div>
+                        <label class="field-label" for="recapStartDate">Startdatum</label>
+                        <input type="date" id="recapStartDate" class="form-control">
+                    </div>
+                    <div>
+                        <label class="field-label" for="recapEndDate">Enddatum</label>
+                        <input type="date" id="recapEndDate" class="form-control">
+                    </div>
+                </div>
+                <div class="date-quick-pills">
+                    <button type="button" class="date-pill" data-preset="all" onclick="setRecapQuickDate('all')">Alle</button>
+                    <button type="button" class="date-pill" data-preset="year_cur" onclick="setRecapQuickDate('year_cur')">{{ quick_dates.cur_year }}</button>
+                    <button type="button" class="date-pill" data-preset="year_prev" onclick="setRecapQuickDate('year_prev')">{{ quick_dates.prev_year }}</button>
+                    <button type="button" class="date-pill" data-preset="cur_month" onclick="setRecapQuickDate('cur_month')">{{ quick_dates.cur_month_name }}</button>
+                    <button type="button" class="date-pill" data-preset="prev_month" onclick="setRecapQuickDate('prev_month')">{{ quick_dates.prev_month_name }}</button>
+                    <button type="button" class="date-pill" data-preset="30d" onclick="setRecapQuickDate('30d')">30 Tage</button>
+                    <button type="button" class="date-pill" data-preset="7d" onclick="setRecapQuickDate('7d')">7 Tage</button>
+                </div>
+            </div>
+
+            <div class="section-block">
+                <div class="section-title">
+                    <span>3. Design-Vorlage</span>
+                    <span class="mode-pill" id="designModeBadge">Einzel-Designs</span>
+                </div>
+                <div id="designGallery" class="design-grid"></div>
+            </div>
+
+            <div class="section-block">
+                <div class="section-title"><span>4. Optionen &amp; Datenschutz</span></div>
+                <label class="toggle-item">
+                    <input type="checkbox" id="optIncludeVia" onchange="onOptionChanged()">
+                    <span><strong>Zwischenhalte (Via) einbeziehen</strong> (für Haltestellen-Zählung &amp; Top-Haltestellen)</span>
+                </label>
+                <label class="toggle-item">
+                    <input type="checkbox" id="optHideHome" onchange="onOptionChanged()">
+                    <span><strong>Heimatorte / Haltestellen verbergen</strong> (blendet Stations- &amp; Städtenamen aus)</span>
+                </label>
+                <label class="toggle-item">
+                    <input type="checkbox" id="optHideUsername" onchange="onOptionChanged()">
+                    <span><strong>Nutzernamen anonymisieren</strong></span>
+                </label>
+                <div class="input-pair">
+                    <div>
+                        <label class="field-label" for="optCustomName">Optionaler Anzeigename / Team-Name</label>
+                        <input type="text" id="optCustomName" class="form-control" maxlength="60" placeholder="z. B. Bahn-Crew Nord" onchange="onOptionChanged()">
+                    </div>
+                    <div>
+                        <label class="field-label" for="optCustomSubtitle">Optionaler Untertitel</label>
+                        <input type="text" id="optCustomSubtitle" class="form-control" maxlength="100" placeholder="z. B. Sommer-Tour auf Schienen" onchange="onOptionChanged()">
+                    </div>
+                </div>
+            </div>
+
+            <div class="section-block">
+                <div class="section-title"><span>5. Export &amp; Teilen</span></div>
+                <div style="display: flex; flex-direction: column; gap: 8px;">
+                    <button type="button" class="btn btn-success" id="btnGenerateDownload" onclick="generateAndExport('download')" style="width: 100%; padding: 11px;">
+                        📥 Als PNG herunterladen
+                    </button>
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                        <button type="button" class="btn" id="btnShareRecap" onclick="generateAndExport('share')">
+                            📤 Direkt teilen
+                        </button>
+                        <button type="button" class="btn btn-outline" onclick="resetCurrentDesignSlots()">
+                            🔄 Design zurücksetzen
+                        </button>
+                    </div>
+                </div>
+                <div id="studioToast" class="status-toast"></div>
+            </div>
+        </div>
+
+        <!-- RECHTE SPALTE: LIVE-VORSCHAU & HOTSPOTS -->
+        <div class="card">
+            <div class="preview-header">
+                <div>
+                    <strong style="color: var(--primary); font-size: 15px;" id="previewTitleLabel">Live-Vorschau</strong>
+                    <span style="font-size: 12.5px; color: #64748b; margin-left: 8px;" id="previewMetaLabel">Lade Daten...</span>
+                </div>
+                <label style="display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: #334155; cursor: pointer;">
+                    <input type="checkbox" id="toggleHotspots" checked onchange="toggleHotspotOverlay()" style="width:16px; height:16px; accent-color:var(--primary);">
+                    ✏️ Klick-Bearbeitung auf Bild anzeigen
+                </label>
+            </div>
+
+            <div class="preview-hint">
+                💡 <strong>Tipp:</strong> Klicke direkt auf eine Kennzahl, Liste, Grafik oder Zeile im Vorschaubild, um sie per Popover anzupassen. Alle Änderungen werden automatisch für deinen Account gespeichert.
+            </div>
+
+            <div class="preview-stage-wrap">
+                <div class="preview-stage" id="previewStage">
+                    <img id="recapPreviewImg" alt="Recap Vorschau" src="">
+                    <div id="hotspotOverlayLayer" class="hotspot-layer active"></div>
+                    <div id="previewSpinner" class="preview-spinner">
+                        <div class="spinner-ring"></div>
+                        <span>Rendere Recap-Vorschau...</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- POPOVER FÜR SLOT-BEARBEITUNG -->
+<div id="slotBackdrop" class="popover-backdrop" onclick="closeSlotEditor()"></div>
+<div id="slotPopover" class="slot-popover" role="dialog" aria-modal="true">
+    <div class="slot-popover-hdr">
+        <span id="slotPopoverTitle">Bereich anpassen</span>
+        <button type="button" class="btn btn-sm btn-secondary" style="padding:2px 8px;" onclick="closeSlotEditor()">✖</button>
+    </div>
+    <div class="slot-popover-body" id="slotPopoverBody"></div>
+    <div class="slot-popover-ftr">
+        <button type="button" class="btn btn-sm btn-outline" onclick="resetSingleSlot()">↩ Standard</button>
+        <div style="display:flex; gap:6px;">
+            <button type="button" class="btn btn-sm btn-secondary" onclick="closeSlotEditor()">Abbrechen</button>
+            <button type="button" class="btn btn-sm btn-success" onclick="applySlotEdit()">✅ Übernehmen</button>
+        </div>
+    </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/js/tom-select.complete.min.js"></script>
+<script>
+    const LOGGED_IN_USER = {{ username | tojson }};
+    const RECAP_DESIGNS = {{ recap_designs | tojson }};
+    const RECAP_PARTNERS = {{ recap_design_partners | tojson }};
+    const RECAP_CATALOG = {{ recap_catalog | tojson }};
+    const DEFAULT_DESIGN_SLOTS = {{ default_design_slots | tojson }};
+    const INITIAL_SETTINGS = {{ current_recap_settings | tojson }};
+    const INITIAL_URL_PARAMS = {{ initial_url_params | tojson }};
+
+    let recapState = {
+        users: [LOGGED_IN_USER],
+        designSingle: 'bento_light',
+        designMulti: 'bento_team_light',
+        activeDesignId: 'bento_light',
+        datePreset: 'year_cur',
+        startDate: '',
+        endDate: '',
+        includeVia: false,
+        hideHome: false,
+        hideUsername: false,
+        customName: '',
+        customSubtitle: '',
+        designSlots: JSON.parse(JSON.stringify(DEFAULT_DESIGN_SLOTS)),
+    };
+
+    let tomUserSelect = null;
+    let currentHotspots = [];
+    let currentPreviewInfo = null;
+    let editingHotspot = null;
+    let previewSeq = 0;
+    let previewDebounce = null;
+    let isBootstrapping = true;
+
+    const BASIS_LABELS = {
+        total: 'Gesamt',
+        per_active_day: 'Ø pro aktivem Reisetag',
+        per_trip: 'Ø pro Fahrt',
+        distance_km: 'Nach Strecke (km)',
+        duration: 'Nach Fahrzeit',
+        trips: 'Nach Anzahl Fahrten',
+    };
+
+    document.addEventListener('DOMContentLoaded', () => {
+        hydrateInitialState();
+
+        tomUserSelect = new TomSelect('#recapUserSelect', {
+            create: true,
+            maxItems: 4,
+            maxOptions: null,
+            plugins: ['remove_button'],
+            placeholder: 'User auswählen oder eintippen (max. 4)...',
+            createFilter: function(input) { return input.trim().length > 0; },
+            onChange: function() {
+                if (isBootstrapping) return;
+                onUsersChanged();
+            }
+        });
+
+        tomUserSelect.setValue(recapState.users, true);
+
+        tomUserSelect.control_input.addEventListener('paste', function(e) {
+            e.preventDefault();
+            const pastedText = (e.clipboardData || window.clipboardData).getData('text');
+            const items = pastedText.replace(/[\[\]'"]/g, '').split(/,\s*/).map(s => s.trim()).filter(Boolean);
+            let currentCount = tomUserSelect.items.length;
+            let skipped = 0;
+            items.forEach(item => {
+                if (currentCount < 4) {
+                    if (!tomUserSelect.options[item]) {
+                        tomUserSelect.addOption({ value: item, text: item });
+                    }
+                    if (!tomUserSelect.items.includes(item)) {
+                        tomUserSelect.addItem(item, true);
+                        currentCount++;
+                    }
+                } else {
+                    skipped++;
+                }
+            });
+            if (skipped > 0) {
+                showToast('Hinweis: Maximal 4 User pro Recap erlaubt.', 'info');
+            }
+            onUsersChanged();
+        });
+
+        document.getElementById('recapStartDate').value = recapState.startDate;
+        document.getElementById('recapEndDate').value = recapState.endDate;
+        document.getElementById('optIncludeVia').checked = recapState.includeVia;
+        document.getElementById('optHideHome').checked = recapState.hideHome;
+        document.getElementById('optHideUsername').checked = recapState.hideUsername;
+        document.getElementById('optCustomName').value = recapState.customName;
+        document.getElementById('optCustomSubtitle').value = recapState.customSubtitle;
+
+        document.getElementById('recapStartDate').addEventListener('change', () => onDateInputChanged());
+        document.getElementById('recapEndDate').addEventListener('change', () => onDateInputChanged());
+
+        syncActiveDesignForUserCount();
+        renderDesignGallery();
+        updateUserBadges();
+        updateQuickPillActiveState();
+
+        isBootstrapping = false;
+        const shouldPersistInitial = !(INITIAL_URL_PARAMS && INITIAL_URL_PARAMS.has_override);
+        requestPreview({ persist: shouldPersistInitial });
+    });
+
+    function hydrateInitialState() {
+        const ls = (INITIAL_SETTINGS && INITIAL_SETTINGS.last_state) || {};
+        const ds = (INITIAL_SETTINGS && INITIAL_SETTINGS.design_slots) || {};
+
+        recapState.designSlots = JSON.parse(JSON.stringify(DEFAULT_DESIGN_SLOTS));
+        for (const [did, slots] of Object.entries(ds)) {
+            if (recapState.designSlots[did] && slots && typeof slots === 'object') {
+                recapState.designSlots[did] = Object.assign({}, recapState.designSlots[did], slots);
+            }
+        }
+
+        recapState.users = Array.isArray(ls.users) && ls.users.length ? ls.users.slice(0, 4) : [LOGGED_IN_USER];
+        recapState.designSingle = (ls.design_single && RECAP_DESIGNS[ls.design_single]) ? ls.design_single : 'bento_light';
+        recapState.designMulti = (ls.design_multi && RECAP_DESIGNS[ls.design_multi]) ? ls.design_multi : 'bento_team_light';
+        recapState.datePreset = ls.date_preset || 'year_cur';
+        recapState.startDate = ls.start_date || '';
+        recapState.endDate = ls.end_date || '';
+        recapState.includeVia = Boolean(ls.include_via_stops);
+        recapState.hideHome = Boolean(ls.hide_home_stops);
+        recapState.hideUsername = Boolean(ls.hide_username);
+        recapState.customName = ls.custom_display_name || '';
+        recapState.customSubtitle = ls.custom_subtitle || '';
+
+        if (INITIAL_URL_PARAMS && INITIAL_URL_PARAMS.has_override) {
+            if (Array.isArray(INITIAL_URL_PARAMS.users) && INITIAL_URL_PARAMS.users.length > 0) {
+                recapState.users = INITIAL_URL_PARAMS.users.slice(0, 4);
+            }
+            if (INITIAL_URL_PARAMS.start_date || INITIAL_URL_PARAMS.end_date) {
+                recapState.startDate = INITIAL_URL_PARAMS.start_date || '';
+                recapState.endDate = INITIAL_URL_PARAMS.end_date || '';
+                recapState.datePreset = '';
+            }
+        }
+    }
+
+    function getSelectedUsers() {
+        const vals = tomUserSelect ? tomUserSelect.getValue() : recapState.users;
+        const clean = (Array.isArray(vals) ? vals : [vals]).map(v => String(v).trim()).filter(Boolean);
+        return clean.length > 0 ? clean.slice(0, 4) : [LOGGED_IN_USER];
+    }
+
+    function syncActiveDesignForUserCount() {
+        const users = recapState.users;
+        const isMulti = users.length >= 2;
+        if (isMulti) {
+            let candidate = recapState.designMulti;
+            if (!RECAP_DESIGNS[candidate] || RECAP_DESIGNS[candidate].mode !== 'multi') {
+                candidate = RECAP_PARTNERS[recapState.designSingle] || 'bento_team_light';
+            }
+            if (candidate === 'versus_battle' && users.length !== 2) {
+                candidate = 'bento_team_light';
+            }
+            recapState.designMulti = candidate;
+            recapState.activeDesignId = candidate;
+        } else {
+            let candidate = recapState.designSingle;
+            if (!RECAP_DESIGNS[candidate] || RECAP_DESIGNS[candidate].mode !== 'single') {
+                candidate = RECAP_PARTNERS[recapState.designMulti] || 'bento_light';
+            }
+            recapState.designSingle = candidate;
+            recapState.activeDesignId = candidate;
+        }
+    }
+
+    function updateUserBadges() {
+        const n = recapState.users.length;
+        const badge = document.getElementById('userCountBadge');
+        const modeBadge = document.getElementById('designModeBadge');
+        if (n <= 1) {
+            badge.textContent = '1 User · Einzel-Recap';
+            modeBadge.textContent = 'Einzel-Designs (5)';
+        } else if (n === 2) {
+            badge.textContent = '2 User · Duo & Versus';
+            modeBadge.textContent = 'Team- & Duo-Designs (5)';
+        } else {
+            badge.textContent = `${n} User · Team${n >= 4 ? ' (Max.)' : ''}`;
+            modeBadge.textContent = 'Team-Designs (4 aktiv)';
+        }
+    }
+
+    function onUsersChanged() {
+        const prevMulti = recapState.users.length >= 2;
+        recapState.users = getSelectedUsers();
+        const nowMulti = recapState.users.length >= 2;
+
+        if (prevMulti !== nowMulti) {
+            const partner = RECAP_PARTNERS[recapState.activeDesignId];
+            if (nowMulti) {
+                recapState.designMulti = (partner && RECAP_DESIGNS[partner]?.mode === 'multi') ? partner : 'bento_team_light';
+            } else {
+                recapState.designSingle = (partner && RECAP_DESIGNS[partner]?.mode === 'single') ? partner : 'bento_light';
+            }
+        }
+        syncActiveDesignForUserCount();
+        updateUserBadges();
+        renderDesignGallery();
+        closeSlotEditor();
+        schedulePreview(true);
+    }
+
+    function renderDesignGallery() {
+        const container = document.getElementById('designGallery');
+        const n = recapState.users.length;
+        const targetMode = n >= 2 ? 'multi' : 'single';
+        const designs = Object.values(RECAP_DESIGNS).filter(d => d.mode === targetMode);
+
+        container.innerHTML = '';
+        designs.forEach(d => {
+            const disabled = (d.id === 'versus_battle' && n !== 2);
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'design-card' + (d.id === recapState.activeDesignId ? ' active' : '');
+            btn.disabled = disabled;
+            if (disabled) {
+                btn.title = 'Nur für genau 2 User verfügbar';
+            }
+            btn.innerHTML = `
+                <div>
+                    <div class="design-name">${escapeHtml(d.name)}</div>
+                    <div class="design-desc">${disabled ? 'Nur für genau 2 User verfügbar' : escapeHtml(d.desc)}</div>
+                </div>
+                <span class="design-badge">${escapeHtml(d.aspect)}</span>
+            `;
+            btn.onclick = () => {
+                if (disabled) return;
+                recapState.activeDesignId = d.id;
+                if (targetMode === 'multi') recapState.designMulti = d.id;
+                else recapState.designSingle = d.id;
+                renderDesignGallery();
+                closeSlotEditor();
+                requestPreview({ persist: true });
+            };
+            container.appendChild(btn);
+        });
+    }
+
+    function setRecapQuickDate(preset) {
+        const sEl = document.getElementById('recapStartDate');
+        const eEl = document.getElementById('recapEndDate');
+        const now = new Date();
+        const pad = n => String(n).padStart(2, '0');
+        const fmt = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        const curYear = now.getFullYear();
+        const curMonth = now.getMonth();
+
+        if (preset === 'all') {
+            sEl.value = '';
+            eEl.value = '';
+        } else if (preset === 'year_cur') {
+            sEl.value = `${curYear}-01-01`;
+            eEl.value = `${curYear}-12-31`;
+        } else if (preset === 'year_prev') {
+            sEl.value = `${curYear - 1}-01-01`;
+            eEl.value = `${curYear - 1}-12-31`;
+        } else if (preset === 'cur_month') {
+            sEl.value = fmt(new Date(curYear, curMonth, 1));
+            eEl.value = fmt(new Date(curYear, curMonth + 1, 0));
+        } else if (preset === 'prev_month') {
+            const py = curMonth === 0 ? curYear - 1 : curYear;
+            const pm = curMonth === 0 ? 11 : curMonth - 1;
+            sEl.value = fmt(new Date(py, pm, 1));
+            eEl.value = fmt(new Date(py, pm + 1, 0));
+        } else if (preset === '30d') {
+            sEl.value = fmt(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 30));
+            eEl.value = fmt(now);
+        } else if (preset === '7d') {
+            sEl.value = fmt(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7));
+            eEl.value = fmt(now);
+        }
+
+        recapState.datePreset = preset;
+        recapState.startDate = sEl.value;
+        recapState.endDate = eEl.value;
+        updateQuickPillActiveState();
+        schedulePreview(true);
+    }
+
+    function onDateInputChanged() {
+        recapState.datePreset = '';
+        recapState.startDate = document.getElementById('recapStartDate').value;
+        recapState.endDate = document.getElementById('recapEndDate').value;
+        updateQuickPillActiveState();
+        schedulePreview(true);
+    }
+
+    function updateQuickPillActiveState() {
+        document.querySelectorAll('.date-pill').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.preset === recapState.datePreset);
+        });
+    }
+
+    function onOptionChanged() {
+        recapState.includeVia = document.getElementById('optIncludeVia').checked;
+        recapState.hideHome = document.getElementById('optHideHome').checked;
+        recapState.hideUsername = document.getElementById('optHideUsername').checked;
+        recapState.customName = document.getElementById('optCustomName').value.trim();
+        recapState.customSubtitle = document.getElementById('optCustomSubtitle').value.trim();
+        schedulePreview(true);
+    }
+
+    function schedulePreview(persist = true) {
+        if (previewDebounce) clearTimeout(previewDebounce);
+        previewDebounce = setTimeout(() => requestPreview({ persist }), 180);
+    }
+
+    function buildPayload(persist = true) {
+        return {
+            users: recapState.users,
+            design_id: recapState.activeDesignId,
+            date_preset: recapState.datePreset,
+            start_date: recapState.startDate,
+            end_date: recapState.endDate,
+            include_via_stops: recapState.includeVia,
+            hide_home_stops: recapState.hideHome,
+            hide_username: recapState.hideUsername,
+            custom_display_name: recapState.customName,
+            custom_subtitle: recapState.customSubtitle,
+            slots: recapState.designSlots[recapState.activeDesignId] || {},
+            all_design_slots: recapState.designSlots,
+            persist: Boolean(persist),
+        };
+    }
+
+    function requestPreview(opts = {}) {
+        const persist = opts.persist !== false;
+        const seq = ++previewSeq;
+        const spinner = document.getElementById('previewSpinner');
+        spinner.classList.add('active');
+
+        fetch('/api/recap/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(buildPayload(persist)),
+        })
+        .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
+        .then(({ ok, data }) => {
+            if (seq !== previewSeq) return;
+            spinner.classList.remove('active');
+            if (!ok || !data.success) {
+                showToast('❌ ' + (data.error || 'Fehler bei Vorschau'), 'error');
+                return;
+            }
+            currentPreviewInfo = data;
+            document.getElementById('recapPreviewImg').src = data.image_data_url;
+            currentHotspots = Array.isArray(data.hotspots) ? data.hotspots : [];
+            renderHotspots();
+
+            const dMeta = RECAP_DESIGNS[data.design_id] || {};
+            document.getElementById('previewTitleLabel').textContent = `${dMeta.name || data.design_id} (${dMeta.size || ''})`;
+            document.getElementById('previewMetaLabel').textContent =
+                `${data.period_label} · ${data.date_range_str} · ${data.total_trips} Fahrten`;
+
+            const spanHint = document.getElementById('chartSpanHint');
+            if (data.resolved_chart_type === 'weekday') {
+                spanHint.textContent = `${Math.max(1, Math.round(data.effective_months * 10) / 10)} Mon. → Wochentag (Auto)`;
+            } else {
+                spanHint.textContent = `${Math.round(data.effective_months)} Mon. → Monate (Auto)`;
+            }
+        })
+        .catch(err => {
+            if (seq !== previewSeq) return;
+            spinner.classList.remove('active');
+            showToast('❌ Netzwerkfehler bei Vorschau: ' + err, 'error');
+        });
+    }
+
+    function toggleHotspotOverlay() {
+        const layer = document.getElementById('hotspotOverlayLayer');
+        const enabled = document.getElementById('toggleHotspots').checked;
+        layer.classList.toggle('active', enabled);
+        layer.style.display = enabled ? 'block' : 'none';
+    }
+
+    function renderHotspots() {
+        const layer = document.getElementById('hotspotOverlayLayer');
+        layer.innerHTML = '';
+        currentHotspots.forEach(hs => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'recap-hotspot';
+            btn.style.left = `${hs.x_pct}%`;
+            btn.style.top = `${hs.y_pct}%`;
+            btn.style.width = `${hs.w_pct}%`;
+            btn.style.height = `${hs.h_pct}%`;
+            btn.title = `${hs.title} — Klicken zum Anpassen`;
+            btn.innerHTML = `<span class="hotspot-badge">✏️ ${escapeHtml(hs.title)}</span>`;
+            btn.onclick = (e) => {
+                e.stopPropagation();
+                openSlotEditor(hs, e);
+            };
+            layer.appendChild(btn);
+        });
+        toggleHotspotOverlay();
+    }
+
+    function supportsDualRowSwitch(slotId) {
+        return slotId.startsWith('row_') || slotId.startsWith('syn_row_');
+    }
+
+    function openSlotEditor(hs, clickEvent) {
+        editingHotspot = hs;
+        const pop = document.getElementById('slotPopover');
+        const backdrop = document.getElementById('slotBackdrop');
+        document.getElementById('slotPopoverTitle').textContent = `✏️ ${hs.title} anpassen`;
+
+        const activeCfg = Object.assign(
+            {},
+            (DEFAULT_DESIGN_SLOTS[recapState.activeDesignId] && DEFAULT_DESIGN_SLOTS[recapState.activeDesignId][hs.slot_id]) || {},
+            hs.current || {},
+            (recapState.designSlots[recapState.activeDesignId] && recapState.designSlots[recapState.activeDesignId][hs.slot_id]) || {}
+        );
+
+        let effectiveKind = hs.slot_kind;
+        if (supportsDualRowSwitch(hs.slot_id)) {
+            effectiveKind = activeCfg.list_type ? 'list' : 'kpi';
+        }
+
+        renderPopoverForm(effectiveKind, activeCfg, hs.slot_id);
+
+        backdrop.classList.add('active');
+        pop.classList.add('active');
+
+        if (window.innerWidth > 768) {
+            const pw = pop.offsetWidth || 360;
+            const ph = pop.offsetHeight || 300;
+            const targetEl = clickEvent && (clickEvent.currentTarget || clickEvent.target);
+            if (targetEl && typeof targetEl.getBoundingClientRect === 'function') {
+                const rect = targetEl.getBoundingClientRect();
+                let left = rect.right + 12;
+                if (left + pw > window.innerWidth - 12) {
+                    left = rect.left - pw - 12;
+                }
+                left = Math.max(12, Math.min(left, window.innerWidth - pw - 12));
+                let top = rect.top;
+                top = Math.max(12, Math.min(top, window.innerHeight - ph - 12));
+                pop.style.left = `${left}px`;
+                pop.style.top = `${top}px`;
+            } else if (clickEvent) {
+                let left = Math.max(12, Math.min(clickEvent.clientX + 14, window.innerWidth - pw - 12));
+                let top = Math.max(12, Math.min(clickEvent.clientY - 20, window.innerHeight - ph - 12));
+                pop.style.left = `${left}px`;
+                pop.style.top = `${top}px`;
+            }
+        } else {
+            pop.style.left = '';
+            pop.style.top = '';
+        }
+    }
+
+    function renderPopoverForm(kind, cfg, slotId) {
+        const body = document.getElementById('slotPopoverBody');
+        const isMulti = recapState.users.length >= 2;
+        const allowDual = supportsDualRowSwitch(slotId);
+
+        let html = '';
+        if (allowDual) {
+            html += `
+                <div class="kind-tabs">
+                    <button type="button" class="kind-tab ${kind === 'kpi' ? 'active' : ''}" onclick="switchDualRowKind('kpi')">📊 Kennzahl (KPI)</button>
+                    <button type="button" class="kind-tab ${kind === 'list' ? 'active' : ''}" onclick="switchDualRowKind('list')">🏆 Top-Liste</button>
+                </div>
+            `;
+        }
+
+        html += `<input type="hidden" id="editSlotKind" value="${escapeHtml(kind)}">`;
+
+        if (kind === 'kpi') {
+            const kpis = RECAP_CATALOG.kpis.filter(k => isMulti || !k.multi_only);
+            const curMetric = cfg.metric || kpis[0].id;
+            html += `
+                <div>
+                    <label class="field-label" for="editKpiMetric">Kennzahl</label>
+                    <select id="editKpiMetric" class="form-control" onchange="onPopoverKpiChange()">
+                        ${kpis.map(k => `<option value="${k.id}" ${k.id === curMetric ? 'selected' : ''}>${escapeHtml(k.label)}</option>`).join('')}
+                    </select>
+                </div>
+                <div id="editKpiBasisWrap"></div>
+                <div id="editKpiExtraWrap"></div>
+            `;
+            body.innerHTML = html;
+            onPopoverKpiChange(cfg);
+            return;
+        }
+
+        if (kind === 'list') {
+            const lists = RECAP_CATALOG.lists.filter(l => isMulti || !l.multi_only);
+            const curList = cfg.list_type || lists[0].id;
+            html += `
+                <div>
+                    <label class="field-label" for="editListType">Rangliste / Kategorie</label>
+                    <select id="editListType" class="form-control" onchange="onPopoverListChange()">
+                        ${lists.map(l => `<option value="${l.id}" ${l.id === curList ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
+                    </select>
+                </div>
+                <div id="editListBasisWrap"></div>
+                <div id="editListExtraWrap"></div>
+            `;
+            body.innerHTML = html;
+            onPopoverListChange(cfg);
+            return;
+        }
+
+        if (kind === 'chart') {
+            const curChart = cfg.chart_type || 'auto';
+            const curBasis = cfg.basis || 'distance_km';
+            const autoSuffix = currentPreviewInfo && currentPreviewInfo.resolved_chart_type === 'weekday'
+                ? ' (aktuell: Wochentag)'
+                : ' (aktuell: Monat)';
+            html += `
+                <div>
+                    <label class="field-label" for="editChartType">Diagramm-Aufteilung</label>
+                    <select id="editChartType" class="form-control">
+                        ${RECAP_CATALOG.charts.map(c => {
+                            const lbl = c.id === 'auto' ? `${c.label}${autoSuffix}` : c.label;
+                            return `<option value="${c.id}" ${c.id === curChart ? 'selected' : ''}>${escapeHtml(lbl)}</option>`;
+                        }).join('')}
+                    </select>
+                </div>
+                <div>
+                    <label class="field-label" for="editChartBasis">Y-Achse / Berechnungsgrundlage</label>
+                    <select id="editChartBasis" class="form-control">
+                        ${RECAP_CATALOG.chart_bases.map(b => `<option value="${b.id}" ${b.id === curBasis ? 'selected' : ''}>${escapeHtml(b.label)}</option>`).join('')}
+                    </select>
+                </div>
+            `;
+            body.innerHTML = html;
+            return;
+        }
+
+        if (kind === 'highlight') {
+            const hls = RECAP_CATALOG.highlights.filter(h => isMulti || !h.multi_only);
+            const curHl = cfg.highlight_type || hls[0].id;
+            html += `
+                <div>
+                    <label class="field-label" for="editHighlightType">Highlight / Rekord</label>
+                    <select id="editHighlightType" class="form-control" onchange="onPopoverHighlightChange()">
+                        ${hls.map(h => `<option value="${h.id}" ${h.id === curHl ? 'selected' : ''}>${escapeHtml(h.label)}</option>`).join('')}
+                    </select>
+                </div>
+                <div id="editHighlightBasisWrap"></div>
+            `;
+            body.innerHTML = html;
+            onPopoverHighlightChange(cfg);
+            return;
+        }
+
+        if (kind === 'gauge') {
+            const curGauge = cfg.metric || 'punctuality_donut';
+            html += `
+                <div>
+                    <label class="field-label" for="editGaugeMetric">Visualisierung</label>
+                    <select id="editGaugeMetric" class="form-control" onchange="onPopoverGaugeChange()">
+                        ${RECAP_CATALOG.gauges.map(g => `<option value="${g.id}" ${g.id === curGauge ? 'selected' : ''}>${escapeHtml(g.label)}</option>`).join('')}
+                    </select>
+                </div>
+                <div id="editGaugeExtraWrap"></div>
+            `;
+            body.innerHTML = html;
+            onPopoverGaugeChange(cfg);
+            return;
+        }
+
+        if (kind === 'map_style') {
+            const modes = RECAP_CATALOG.map_color_modes.filter(m => isMulti || !m.multi_only);
+            const curMode = cfg.color_mode || (isMulti ? 'user' : 'category');
+            const showLbl = cfg.show_labels !== false;
+            html += `
+                <div>
+                    <label class="field-label" for="editMapColorMode">Linien-Färbung</label>
+                    <select id="editMapColorMode" class="form-control">
+                        ${modes.map(m => `<option value="${m.id}" ${m.id === curMode ? 'selected' : ''}>${escapeHtml(m.label)}</option>`).join('')}
+                    </select>
+                </div>
+                <label class="toggle-item" style="margin:0;">
+                    <input type="checkbox" id="editMapShowLabels" ${showLbl ? 'checked' : ''}>
+                    <span>Top-Haltestellen auf der Karte beschriften</span>
+                </label>
+            `;
+            body.innerHTML = html;
+        }
+    }
+
+    function switchDualRowKind(targetKind) {
+        if (!editingHotspot) return;
+        const defaultCfg = targetKind === 'list'
+            ? { list_type: recapState.users.length >= 2 ? 'common_stops' : 'top_lines', basis: 'distance_km' }
+            : { metric: 'distance_km', basis: 'total' };
+        renderPopoverForm(targetKind, defaultCfg, editingHotspot.slot_id);
+    }
+
+    function onPopoverKpiChange(prefillCfg) {
+        const metric = document.getElementById('editKpiMetric').value;
+        const meta = RECAP_CATALOG.kpis.find(k => k.id === metric) || { bases: ['total'] };
+        const basisWrap = document.getElementById('editKpiBasisWrap');
+        const extraWrap = document.getElementById('editKpiExtraWrap');
+        const curBasis = (prefillCfg && prefillCfg.basis) || meta.bases[0] || 'total';
+
+        if (meta.bases && meta.bases.length > 1) {
+            basisWrap.innerHTML = `
+                <label class="field-label" for="editKpiBasis">Berechnungsgrundlage</label>
+                <select id="editKpiBasis" class="form-control">
+                    ${meta.bases.map(b => `<option value="${b}" ${b === curBasis ? 'selected' : ''}>${escapeHtml(BASIS_LABELS[b] || b)}</option>`).join('')}
+                </select>
+            `;
+        } else {
+            basisWrap.innerHTML = `<input type="hidden" id="editKpiBasis" value="${meta.bases[0] || 'total'}">`;
+        }
+
+        let extraHtml = '';
+        if (meta.supports_threshold) {
+            const curThr = Number((prefillCfg && prefillCfg.threshold) || 6);
+            extraHtml += `
+                <label class="field-label" for="editKpiThreshold">Pünktlichkeits-Grenze</label>
+                <select id="editKpiThreshold" class="form-control">
+                    <option value="0" ${curThr === 0 ? 'selected' : ''}>Exakt pünktlich (<= 0 Min.)</option>
+                    <option value="3" ${curThr === 3 ? 'selected' : ''}>Streng (< 3 Min.)</option>
+                    <option value="6" ${curThr === 6 ? 'selected' : ''}>Standard (< 6 Min.)</option>
+                    <option value="15" ${curThr === 15 ? 'selected' : ''}>Kulanz (< 15 Min.)</option>
+                </select>
+            `;
+        }
+        if (meta.supports_include_via) {
+            const incVia = Boolean((prefillCfg && prefillCfg.include_via !== undefined) ? prefillCfg.include_via : recapState.includeVia);
+            extraHtml += `
+                <label class="toggle-item" style="margin:6px 0 0 0;">
+                    <input type="checkbox" id="editSlotIncludeVia" ${incVia ? 'checked' : ''}>
+                    <span>Zwischenhalte (Via) für diesen Slot mitzählen</span>
+                </label>
+            `;
+        }
+        extraWrap.innerHTML = extraHtml;
+    }
+
+    function onPopoverListChange(prefillCfg) {
+        const ltype = document.getElementById('editListType').value;
+        const meta = RECAP_CATALOG.lists.find(l => l.id === ltype) || { bases: ['distance_km'] };
+        const basisWrap = document.getElementById('editListBasisWrap');
+        const extraWrap = document.getElementById('editListExtraWrap');
+        const curBasis = (prefillCfg && prefillCfg.basis) || meta.bases[0] || 'distance_km';
+
+        if (meta.bases && meta.bases.length > 1) {
+            basisWrap.innerHTML = `
+                <label class="field-label" for="editListBasis">Sortierung &amp; Wert</label>
+                <select id="editListBasis" class="form-control">
+                    ${meta.bases.map(b => `<option value="${b}" ${b === curBasis ? 'selected' : ''}>${escapeHtml(BASIS_LABELS[b] || b)}</option>`).join('')}
+                </select>
+            `;
+        } else {
+            basisWrap.innerHTML = `<input type="hidden" id="editListBasis" value="${meta.bases[0] || 'trips'}">`;
+        }
+
+        if (meta.supports_include_via) {
+            const incVia = Boolean((prefillCfg && prefillCfg.include_via !== undefined) ? prefillCfg.include_via : recapState.includeVia);
+            extraWrap.innerHTML = `
+                <label class="toggle-item" style="margin:0;">
+                    <input type="checkbox" id="editSlotIncludeVia" ${incVia ? 'checked' : ''}>
+                    <span>Zwischenhalte (Via) einbeziehen</span>
+                </label>
+            `;
+        } else {
+            extraWrap.innerHTML = '';
+        }
+    }
+
+    function onPopoverHighlightChange(prefillCfg) {
+        const htype = document.getElementById('editHighlightType').value;
+        const meta = RECAP_CATALOG.highlights.find(h => h.id === htype) || { bases: [] };
+        const wrap = document.getElementById('editHighlightBasisWrap');
+        const curBasis = (prefillCfg && prefillCfg.basis) || 'distance_km';
+        if (meta.bases && meta.bases.length > 0) {
+            wrap.innerHTML = `
+                <label class="field-label" for="editHighlightBasis">Kriterium für Aktivsten Tag</label>
+                <select id="editHighlightBasis" class="form-control">
+                    ${meta.bases.map(b => `<option value="${b}" ${b === curBasis ? 'selected' : ''}>${escapeHtml(BASIS_LABELS[b] || b)}</option>`).join('')}
+                </select>
+            `;
+        } else {
+            wrap.innerHTML = '';
+        }
+    }
+
+    function onPopoverGaugeChange(prefillCfg) {
+        const metric = document.getElementById('editGaugeMetric').value;
+        const meta = RECAP_CATALOG.gauges.find(g => g.id === metric) || {};
+        const wrap = document.getElementById('editGaugeExtraWrap');
+        if (meta.supports_threshold) {
+            const curThr = Number((prefillCfg && prefillCfg.threshold) || 6);
+            wrap.innerHTML = `
+                <label class="field-label" for="editGaugeThreshold">Pünktlichkeits-Grenze</label>
+                <select id="editGaugeThreshold" class="form-control">
+                    <option value="0" ${curThr === 0 ? 'selected' : ''}>Exakt pünktlich (<= 0 Min.)</option>
+                    <option value="3" ${curThr === 3 ? 'selected' : ''}>Streng (< 3 Min.)</option>
+                    <option value="6" ${curThr === 6 ? 'selected' : ''}>Standard (< 6 Min.)</option>
+                    <option value="15" ${curThr === 15 ? 'selected' : ''}>Kulanz (< 15 Min.)</option>
+                </select>
+            `;
+        } else if (meta.bases && meta.bases.length > 0) {
+            const curBasis = (prefillCfg && prefillCfg.basis) || 'distance_km';
+            wrap.innerHTML = `
+                <label class="field-label" for="editGaugeBasis">Berechnungsgrundlage</label>
+                <select id="editGaugeBasis" class="form-control">
+                    ${meta.bases.map(b => `<option value="${b}" ${b === curBasis ? 'selected' : ''}>${escapeHtml(BASIS_LABELS[b] || b)}</option>`).join('')}
+                </select>
+            `;
+        } else {
+            wrap.innerHTML = '';
+        }
+    }
+
+    function applySlotEdit() {
+        if (!editingHotspot) return;
+        const kind = document.getElementById('editSlotKind').value;
+        const slotId = editingHotspot.slot_id;
+        let nextCfg = {};
+
+        if (kind === 'kpi') {
+            nextCfg = {
+                metric: document.getElementById('editKpiMetric').value,
+                basis: document.getElementById('editKpiBasis').value,
+            };
+            const thrEl = document.getElementById('editKpiThreshold');
+            if (thrEl) nextCfg.threshold = parseInt(thrEl.value, 10);
+            const viaEl = document.getElementById('editSlotIncludeVia');
+            if (viaEl) nextCfg.include_via = viaEl.checked;
+        } else if (kind === 'list') {
+            nextCfg = {
+                list_type: document.getElementById('editListType').value,
+                basis: document.getElementById('editListBasis').value,
+            };
+            const viaEl = document.getElementById('editSlotIncludeVia');
+            if (viaEl) nextCfg.include_via = viaEl.checked;
+        } else if (kind === 'chart') {
+            nextCfg = {
+                chart_type: document.getElementById('editChartType').value,
+                basis: document.getElementById('editChartBasis').value,
+            };
+        } else if (kind === 'highlight') {
+            nextCfg = {
+                highlight_type: document.getElementById('editHighlightType').value,
+            };
+            const bEl = document.getElementById('editHighlightBasis');
+            if (bEl) nextCfg.basis = bEl.value;
+        } else if (kind === 'gauge') {
+            nextCfg = {
+                metric: document.getElementById('editGaugeMetric').value,
+            };
+            const thrEl = document.getElementById('editGaugeThreshold');
+            if (thrEl) nextCfg.threshold = parseInt(thrEl.value, 10);
+            const bEl = document.getElementById('editGaugeBasis');
+            if (bEl) nextCfg.basis = bEl.value;
+        } else if (kind === 'map_style') {
+            nextCfg = {
+                color_mode: document.getElementById('editMapColorMode').value,
+                show_labels: document.getElementById('editMapShowLabels').checked,
+            };
+        }
+
+        if (!recapState.designSlots[recapState.activeDesignId]) {
+            recapState.designSlots[recapState.activeDesignId] = {};
+        }
+        recapState.designSlots[recapState.activeDesignId][slotId] = nextCfg;
+        closeSlotEditor();
+        requestPreview({ persist: true });
+    }
+
+    function resetSingleSlot() {
+        if (!editingHotspot) return;
+        const did = recapState.activeDesignId;
+        const sid = editingHotspot.slot_id;
+        if (!recapState.designSlots[did]) recapState.designSlots[did] = {};
+        if (DEFAULT_DESIGN_SLOTS[did] && DEFAULT_DESIGN_SLOTS[did][sid]) {
+            recapState.designSlots[did][sid] = JSON.parse(JSON.stringify(DEFAULT_DESIGN_SLOTS[did][sid]));
+        } else {
+            delete recapState.designSlots[did][sid];
+        }
+        closeSlotEditor();
+        requestPreview({ persist: true });
+    }
+
+    function closeSlotEditor() {
+        document.getElementById('slotBackdrop').classList.remove('active');
+        document.getElementById('slotPopover').classList.remove('active');
+        editingHotspot = null;
+    }
+
+    function resetCurrentDesignSlots() {
+        const did = recapState.activeDesignId;
+        fetch('/api/recap/settings/reset', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scope: 'design', design_id: did }),
+        })
+        .then(r => r.json())
+        .then(d => {
+            if (d.success && DEFAULT_DESIGN_SLOTS[did]) {
+                recapState.designSlots[did] = JSON.parse(JSON.stringify(DEFAULT_DESIGN_SLOTS[did]));
+                showToast('🔄 Design-Slots auf Standard zurückgesetzt.', 'info');
+                requestPreview({ persist: true });
+            } else {
+                showToast('❌ Zurücksetzen fehlgeschlagen.', 'error');
+            }
+        });
+    }
+
+    async function generateAndExport(mode) {
+        const dlBtn = document.getElementById('btnGenerateDownload');
+        const shBtn = document.getElementById('btnShareRecap');
+        dlBtn.disabled = true;
+        shBtn.disabled = true;
+        showToast('⏳ Generiere finale PNG-Datei...', 'info');
+
+        try {
+            const resp = await fetch('/api/recap/generate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(buildPayload(true)),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.success) {
+                showToast('❌ ' + (data.error || 'Generierung fehlgeschlagen'), 'error');
+                return;
+            }
+
+            if (mode === 'share' && navigator.share && navigator.canShare) {
+                try {
+                    const imgResp = await fetch(data.download_url);
+                    const blob = await imgResp.blob();
+                    const file = new File([blob], data.filename, { type: 'image/png' });
+                    if (navigator.canShare({ files: [file] })) {
+                        await navigator.share({
+                            files: [file],
+                            title: 'Mein Träwelling Recap',
+                            text: `${data.period_label} (${data.date_range_str})`,
+                        });
+                        showToast(`✅ Recap geteilt und im Dashboard unter „Social-Media Recaps“ gespeichert: <a href="${data.view_url}" target="_blank" style="color:inherit; font-weight:700;">Ansehen</a>`, 'success', true);
+                        return;
+                    }
+                } catch (shareErr) {
+                    if (shareErr && shareErr.name === 'AbortError') {
+                        showToast('ℹ️ Teilen abgebrochen. Das Bild wurde dennoch im Dashboard gespeichert.', 'info');
+                        return;
+                    }
+                }
+            }
+
+            const a = document.createElement('a');
+            a.href = data.download_url;
+            a.download = data.filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+
+            showToast(
+                `✅ PNG erstellt &amp; im Dashboard unter <strong>Social-Media Recaps</strong> gespeichert! <a href="${data.view_url}" target="_blank" style="color:inherit; font-weight:700; text-decoration:underline;">Bild öffnen</a>`,
+                'success',
+                true
+            );
+        } catch (err) {
+            showToast('❌ Netzwerkfehler beim Export: ' + err, 'error');
+        } finally {
+            dlBtn.disabled = false;
+            shBtn.disabled = false;
+        }
+    }
+
+    function showToast(msg, type = 'info', isHtml = false) {
+        const el = document.getElementById('studioToast');
+        el.className = 'status-toast ' + type;
+        if (isHtml) el.innerHTML = msg;
+        else el.textContent = msg;
+    }
+
+    function triggerDbSync() {
+        const btn = document.getElementById('syncBtn');
+        if (btn) btn.disabled = true;
+
+        const fd = new FormData();
+        getSelectedUsers().forEach(u => fd.append('users', u));
+        fd.append('update_db', 'on');
+        fd.append('source', 'recap');
+
+        fetch('/start_generation', { method: 'POST', body: fd })
+        .then(r => r.json())
+        .then(d => {
+            if (!d.task_id) {
+                showToast('❌ Fehler beim Starten des Syncs: ' + (d.error || 'Unbekannt'), 'error');
+                if (btn) btn.disabled = false;
+                return;
+            }
+            if (window.startGlobalSyncWidget) {
+                window.startGlobalSyncWidget(d.task_id, function() {
+                    if (btn) btn.disabled = false;
+                    requestPreview({ persist: false });
+                });
+            }
+        })
+        .catch(err => {
+            showToast('❌ Netzwerkfehler beim Sync: ' + err, 'error');
+            if (btn) btn.disabled = false;
+        });
+    }
+
+    if (window.onGlobalSyncCompleted) {
+        window.onGlobalSyncCompleted(function() {
+            const btn = document.getElementById('syncBtn');
+            if (btn) btn.disabled = false;
+            requestPreview({ persist: false });
+        });
+    }
+
+    function escapeHtml(str) {
+        if (str === null || str === undefined) return '';
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+</script>
+</body>
+</html>

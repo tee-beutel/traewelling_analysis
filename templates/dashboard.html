@@ -471,6 +471,7 @@
         <div class="header-nav">
             <a href="/" class="btn" style="background-color: #4363d8;">🏠 Start</a>
             <a href="/interactive" class="btn" style="background-color: #28a745;">🔍 Interaktiv</a>
+            <a href="/recap" class="btn" style="background-color: #d63384;">📸 Recap</a>
             <a href="/settings" class="btn" style="background-color: #e67e22;">⚙️ Baukasten</a>
             <a href="/ai" class="btn" style="background-color: #6f42c1;">🤖 KI-Assistent</a>
             <a href="/logout" class="btn btn-logout">Logout</a>
@@ -551,6 +552,12 @@
                                         <span>Lite-Version <small style="color: var(--text-muted); display: block; font-size: 11.5px;">Mobil-optimiert: Ohne Filter &amp; Highlighting</small></span>
                                     </label>
                                 </div>
+                                <div id="label_gen_map_hide_estimated" class="checkbox-sublabel">
+                                    <label class="checkbox-label" style="margin: 0;">
+                                        <input type="checkbox" name="gen_map_hide_estimated" id="gen_map_hide_estimated">
+                                        <span>Geschätzte Abschnitte standardmäßig ausblenden <small style="color: var(--text-muted); display: block; font-size: 11.5px;">Blendet direkte Luftlinien zwischen Halten ohne Stützpunkte aus</small></span>
+                                    </label>
+                                </div>
                                 
                                 <label class="checkbox-label">
                                     <input type="checkbox" name="gen_stop_map" id="gen_stop_map" checked>
@@ -618,7 +625,7 @@
                 {% for file in group_files %}
                     <li class="file-item" data-filename="{{ file.name }}">
                         <div class="file-name-wrapper">
-                            <span>{% if file.name.endswith('.xlsx') %}📊{% elif 'map' in file.name %}🗺️{% else %}📈{% endif %}</span>
+                            <span>{% if file.name.endswith('.xlsx') %}📊{% elif file.folder == 'recaps' or file.name.endswith('.png') %}📸{% elif 'map' in file.name %}🗺️{% else %}📈{% endif %}</span>
                             <span>{{ file.name }}</span>
                         </div>
                         <div class="file-buttons">
@@ -675,13 +682,22 @@
         document.getElementById('gen_map').addEventListener('change', function() {
             const liteLabel = document.getElementById('label_gen_map_lite');
             const liteCheckbox = document.getElementById('gen_map_lite');
+            const estLabel = document.getElementById('label_gen_map_hide_estimated');
+            const estCheckbox = document.getElementById('gen_map_hide_estimated');
             if (this.checked) {
                 liteLabel.style.display = 'block';
                 liteCheckbox.disabled = false;
+                if (estLabel) estLabel.style.display = 'block';
+                if (estCheckbox) estCheckbox.disabled = false;
             } else {
                 liteLabel.style.display = 'none';
                 liteCheckbox.checked = false;
                 liteCheckbox.disabled = true;
+                if (estLabel) estLabel.style.display = 'none';
+                if (estCheckbox) {
+                    estCheckbox.checked = false;
+                    estCheckbox.disabled = true;
+                }
             }
         });
 
@@ -928,7 +944,7 @@
             li.setAttribute('data-filename', file.name);
             li.style.borderLeft = "4px solid var(--success)";
 
-            let icon = file.name.endsWith('.xlsx') ? '📊' : (file.name.includes('map') ? '🗺️' : '📈');
+            let icon = file.name.endsWith('.xlsx') ? '📊' : ((file.folder === 'recaps' || file.name.endsWith('.png')) ? '📸' : (file.name.includes('map') ? '🗺️' : '📈'));
             let buttons = '';
             if (!file.name.endsWith('.xlsx')) {
                 buttons += `<a href="/files/view/${file.folder}/${encodeURIComponent(file.name)}" target="_blank" class="btn" style="background:#4363d8;">Ansehen</a>`;

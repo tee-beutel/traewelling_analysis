@@ -279,6 +279,7 @@
         const folder = (f && f.folder) ? String(f.folder) : '';
         const name = (f && (f.name || f.filename)) ? String(f.name || f.filename) : '';
         if (folder === 'user' || folder === 'shared') return '📊';
+        if (folder === 'recaps') return '📸';
         if (folder === 'polylines') {
             return name.includes('stops_map') ? '📍' : '🗺️';
         }

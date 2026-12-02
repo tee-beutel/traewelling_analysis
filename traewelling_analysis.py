@@ -875,6 +875,11 @@ def init_db() -> sqlite3.Connection:
         pass
 
     try:
+        cursor.execute("ALTER TABLE user_login_data ADD COLUMN recap_settings TEXT")
+    except sqlite3.OperationalError:
+        pass
+
+    try:
         cursor.execute("ALTER TABLE users ADD COLUMN privilegeCheckpoints TEXT")
         cursor.execute("SELECT username, highestPrivilege FROM users")
         for u_name, h_priv in cursor.fetchall():
@@ -1028,6 +1033,10 @@ def init_db() -> sqlite3.Connection:
                       )''')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS polylines (statusId INTEGER PRIMARY KEY, geometry TEXT)''')
+    try:
+        cursor.execute("ALTER TABLE polylines ADD COLUMN estimatedSegments TEXT")
+    except sqlite3.OperationalError:
+        pass
     cursor.execute('''CREATE INDEX IF NOT EXISTS idx_journeys_username ON journeys(username)''')
     cursor.execute('''CREATE INDEX IF NOT EXISTS idx_journeys_dates ON journeys(arrivalFinal, departureFinal)''')
     cursor.execute('''CREATE INDEX IF NOT EXISTS idx_journeys_tripId ON journeys(tripId)''')
@@ -2037,6 +2046,16 @@ def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict,
                    syncedAt = excluded.syncedAt''',
             synced_rows
         )
+
+    if processed_trip_ids:
+        trip_id_list = list(processed_trip_ids)
+        for i in range(0, len(trip_id_list), 900):
+            chunk = trip_id_list[i:i + 900]
+            placeholders = ','.join(['?'] * len(chunk))
+            cursor.execute(
+                f"UPDATE polylines SET estimatedSegments = NULL WHERE estimatedSegments IS NOT NULL AND statusId IN (SELECT statusId FROM journeys WHERE tripId IN ({placeholders}))",
+                chunk
+            )
 
     conn.commit()
 
@@ -5487,6 +5506,319 @@ def encode_geojson_geometry(geom_str: str | dict | None) -> list[str]:
     return encoded_lines
 
 
+ESTIMATED_STOP_MATCH_TOLERANCE_M = 100.0
+
+
+def _parse_valid_coord(lat_val, lon_val) -> tuple[float, float] | None:
+    if lat_val is None or lon_val is None:
+        return None
+    try:
+        lat = float(lat_val)
+        lon = float(lon_val)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    return (lat, lon)
+
+
+def compute_estimated_segments_for_geometry(
+    geom_str_or_dict,
+    stop_coords: list[tuple[float, float]],
+    tolerance_m: float = ESTIMATED_STOP_MATCH_TOLERANCE_M
+) -> list[list[int]]:
+    if not geom_str_or_dict or not stop_coords:
+        return []
+
+    valid_stops: list[tuple[float, float]] = []
+    for item in stop_coords:
+        if not item or len(item) < 2:
+            continue
+        parsed = _parse_valid_coord(item[0], item[1])
+        if parsed is not None:
+            valid_stops.append(parsed)
+    if len(valid_stops) < 2:
+        return []
+
+    if isinstance(geom_str_or_dict, str):
+        try:
+            geom = json.loads(geom_str_or_dict)
+        except Exception:
+            return []
+    elif isinstance(geom_str_or_dict, dict):
+        geom = geom_str_or_dict
+    else:
+        return []
+
+    if not isinstance(geom, dict):
+        return []
+
+    gtype = geom.get("type")
+    coords = geom.get("coordinates") or []
+    if gtype == "LineString":
+        lines = [coords]
+    elif gtype == "MultiLineString":
+        lines = coords
+    else:
+        return []
+
+    ref_lat = sum(s[0] for s in valid_stops) / len(valid_stops)
+    lat_m = 111320.0
+    cos_lat = max(1e-6, abs(math.cos(math.radians(ref_lat))))
+    lon_m = 111320.0 * cos_lat
+    eps_lat = tolerance_m / lat_m
+    eps_lon = tolerance_m / lon_m
+    tol_sq = tolerance_m * tolerance_m
+
+    result_per_line: list[list[int]] = []
+    any_estimated = False
+
+    for line in lines:
+        if not isinstance(line, list) or len(line) < 2:
+            result_per_line.append([])
+            continue
+
+        hits: list[int] = []
+        parsed_pts: list[tuple[float, float] | None] = []
+        for pt in line:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                hits.append(-1)
+                parsed_pts.append(None)
+                continue
+            try:
+                pt_lon = float(pt[0])
+                pt_lat = float(pt[1])
+            except (TypeError, ValueError):
+                hits.append(-1)
+                parsed_pts.append(None)
+                continue
+            if not (math.isfinite(pt_lat) and math.isfinite(pt_lon)):
+                hits.append(-1)
+                parsed_pts.append(None)
+                continue
+
+            parsed_pts.append((pt_lon, pt_lat))
+            best_idx = -1
+            best_dist_sq = tol_sq + 1.0
+            for s_idx, (s_lat, s_lon) in enumerate(valid_stops):
+                dlat = abs(pt_lat - s_lat)
+                if dlat > eps_lat:
+                    continue
+                dlon = abs(pt_lon - s_lon)
+                if dlon > eps_lon:
+                    continue
+                dy = dlat * lat_m
+                dx = dlon * lon_m
+                dist_sq = dx * dx + dy * dy
+                if dist_sq <= tol_sq and dist_sq < best_dist_sq:
+                    best_dist_sq = dist_sq
+                    best_idx = s_idx
+            hits.append(best_idx)
+
+        est_indices: list[int] = []
+        for k in range(len(line) - 1):
+            if hits[k] != -1 and hits[k + 1] != -1 and hits[k] != hits[k + 1]:
+                p1 = parsed_pts[k]
+                p2 = parsed_pts[k + 1]
+                if p1 is not None and p2 is not None:
+                    if round(p1[0], 5) != round(p2[0], 5) or round(p1[1], 5) != round(p2[1], 5):
+                        est_indices.append(k)
+
+        if est_indices:
+            any_estimated = True
+        result_per_line.append(est_indices)
+
+    return result_per_line if any_estimated else []
+
+
+def ensure_estimated_segments_computed(conn: sqlite3.Connection, status_ids: list[int]) -> dict[int, list[list[int]]]:
+    if not status_ids:
+        return {}
+
+    unique_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for raw_sid in status_ids:
+        try:
+            sid_int = int(raw_sid)
+        except (TypeError, ValueError):
+            continue
+        if sid_int not in seen_ids:
+            seen_ids.add(sid_int)
+            unique_ids.append(sid_int)
+
+    if not unique_ids:
+        return {}
+
+    cursor = conn.cursor()
+    result: dict[int, list[list[int]]] = {}
+    to_compute: dict[int, str] = {}
+    updates: list[tuple[str, int]] = []
+
+    chunk_size = 900
+    for i in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[i:i + chunk_size]
+        placeholders = ','.join(['?'] * len(chunk))
+        cursor.execute(
+            f"SELECT statusId, geometry, estimatedSegments FROM polylines WHERE statusId IN ({placeholders})",
+            chunk
+        )
+        for raw_sid, geom_str, est_str in cursor.fetchall():
+            sid_int = int(raw_sid)
+            if est_str is not None:
+                try:
+                    parsed = json.loads(est_str)
+                    result[sid_int] = parsed if isinstance(parsed, list) else []
+                except Exception:
+                    result[sid_int] = []
+            elif not geom_str or not str(geom_str).strip():
+                result[sid_int] = []
+                updates.append(("[]", sid_int))
+            else:
+                to_compute[sid_int] = geom_str
+
+    if to_compute:
+        compute_ids = list(to_compute.keys())
+        journey_info: dict[int, tuple] = {}
+        unique_trip_ids: set[int] = set()
+
+        for i in range(0, len(compute_ids), chunk_size):
+            chunk = compute_ids[i:i + chunk_size]
+            placeholders = ','.join(['?'] * len(chunk))
+            cursor.execute(
+                f"""SELECT j.statusId, j.tripId, j.originId, j.destinationId,
+                           j.originStopIndex, j.destinationStopIndex, j.interStops,
+                           o.latitude, o.longitude, d.latitude, d.longitude
+                    FROM journeys j
+                    LEFT JOIN stops o ON j.originId = o.id
+                    LEFT JOIN stops d ON j.destinationId = d.id
+                    WHERE j.statusId IN ({placeholders})""",
+                chunk
+            )
+            for row in cursor.fetchall():
+                sid_int = int(row[0])
+                trip_id = row[1]
+                if trip_id is not None:
+                    try:
+                        trip_id_int = int(trip_id)
+                        unique_trip_ids.add(trip_id_int)
+                    except (TypeError, ValueError):
+                        trip_id_int = None
+                else:
+                    trip_id_int = None
+                journey_info[sid_int] = (
+                    trip_id_int, row[2], row[3], row[4], row[5], row[6],
+                    _parse_valid_coord(row[7], row[8]),
+                    _parse_valid_coord(row[9], row[10])
+                )
+
+        stopovers_by_trip: dict[int, list[tuple[int, tuple[float, float]]]] = defaultdict(list)
+        if unique_trip_ids:
+            trip_id_list = list(unique_trip_ids)
+            for i in range(0, len(trip_id_list), chunk_size):
+                chunk = trip_id_list[i:i + chunk_size]
+                placeholders = ','.join(['?'] * len(chunk))
+                cursor.execute(
+                    f"""SELECT ts.tripId, ts.stopIndex, s.latitude, s.longitude
+                        FROM trip_stopovers ts
+                        JOIN stops s ON ts.stationId = s.id
+                        WHERE ts.tripId IN ({placeholders})
+                          AND COALESCE(ts.cancelled, 0) = 0
+                          AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+                        ORDER BY ts.tripId, ts.stopIndex""",
+                    chunk
+                )
+                for raw_tid, raw_sidx, lat_val, lon_val in cursor.fetchall():
+                    coord = _parse_valid_coord(lat_val, lon_val)
+                    if coord is not None and raw_tid is not None:
+                        try:
+                            tid_int = int(raw_tid)
+                            sidx_int = int(raw_sidx) if raw_sidx is not None else 0
+                            stopovers_by_trip[tid_int].append((sidx_int, coord))
+                        except (TypeError, ValueError):
+                            continue
+
+        # Fallback für Altdaten ohne trip_stopovers, aber mit interStops (JSON-Namen)
+        needed_stop_names: set[str] = set()
+        parsed_inter_names: dict[int, list[str]] = {}
+        for sid_int, j_row in journey_info.items():
+            trip_id_int = j_row[0]
+            inter_raw = j_row[5]
+            if (trip_id_int is None or trip_id_int not in stopovers_by_trip) and inter_raw:
+                try:
+                    names = json.loads(inter_raw) if isinstance(inter_raw, str) else inter_raw
+                    if isinstance(names, list) and names:
+                        clean_names = [str(n).strip() for n in names if n is not None and str(n).strip()]
+                        if clean_names:
+                            parsed_inter_names[sid_int] = clean_names
+                            needed_stop_names.update(clean_names)
+                except Exception:
+                    pass
+
+        stop_coords_by_name: dict[str, tuple[float, float]] = {}
+        if needed_stop_names:
+            name_list = list(needed_stop_names)
+            for i in range(0, len(name_list), chunk_size):
+                chunk = name_list[i:i + chunk_size]
+                placeholders = ','.join(['?'] * len(chunk))
+                cursor.execute(
+                    f"""SELECT stopName, latitude, longitude
+                        FROM stops
+                        WHERE stopName IN ({placeholders})
+                          AND latitude IS NOT NULL AND longitude IS NOT NULL""",
+                    chunk
+                )
+                for sname, lat_val, lon_val in cursor.fetchall():
+                    if sname and sname not in stop_coords_by_name:
+                        coord = _parse_valid_coord(lat_val, lon_val)
+                        if coord is not None:
+                            stop_coords_by_name[sname] = coord
+
+        for sid_int, geom_str in to_compute.items():
+            j_row = journey_info.get(sid_int)
+            stop_coords: list[tuple[float, float]] = []
+            seen_coords: set[tuple[float, float]] = set()
+
+            def _add_coord(c: tuple[float, float] | None) -> None:
+                if c is not None and c not in seen_coords:
+                    seen_coords.add(c)
+                    stop_coords.append(c)
+
+            if j_row is not None:
+                trip_id_int, _oid, _did, o_idx_raw, d_idx_raw, _inter, origin_coord, dest_coord = j_row
+                _add_coord(origin_coord)
+
+                if trip_id_int is not None and trip_id_int in stopovers_by_trip:
+                    trip_stops = stopovers_by_trip[trip_id_int]
+                    if o_idx_raw is not None and d_idx_raw is not None:
+                        try:
+                            o_idx = int(o_idx_raw)
+                            d_idx = int(d_idx_raw)
+                            for sidx, coord in trip_stops:
+                                if o_idx < sidx < d_idx:
+                                    _add_coord(coord)
+                        except (TypeError, ValueError):
+                            for _sidx, coord in trip_stops:
+                                _add_coord(coord)
+                    else:
+                        for _sidx, coord in trip_stops:
+                            _add_coord(coord)
+                elif sid_int in parsed_inter_names:
+                    for sname in parsed_inter_names[sid_int]:
+                        _add_coord(stop_coords_by_name.get(sname))
+
+                _add_coord(dest_coord)
+
+            est_list = compute_estimated_segments_for_geometry(geom_str, stop_coords)
+            result[sid_int] = est_list
+            updates.append((json.dumps(est_list, separators=(',', ':')), sid_int))
+
+    if updates:
+        cursor.executemany("UPDATE polylines SET estimatedSegments = ? WHERE statusId = ?", updates)
+        conn.commit()
+
+    return result
+
+
 def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, log_callback=None,
                     progress_callback=None, rate_limit_callback=None, check_stop_callback=None,
                     batch_callback=None) -> dict:
@@ -5594,6 +5926,8 @@ def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, 
                     cursor.execute("REPLACE INTO polylines(statusId, geometry) VALUES(?, ?)", (sid_key, geom_str))
 
                 conn.commit()  # Speichert direkt nach jedem 50er-Block ab
+                if batch_geom:
+                    ensure_estimated_segments_computed(conn, list(batch_geom.keys()))
                 if batch_callback:
                     batch_callback(batch_geom)
 
@@ -5636,9 +5970,12 @@ def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, 
                             sid_key = int(sid)
                         except (TypeError, ValueError):
                             sid_key = sid
-                        cursor.execute("REPLACE INTO polylines(statusId, geometry) VALUES(?, ?)", (sid_key, ""))
+                        cursor.execute("REPLACE INTO polylines(statusId, geometry, estimatedSegments) VALUES(?, ?, ?)", (sid_key, "", "[]"))
                     conn.commit()
                     emit_progress(done_items, f"Polylines geladen: {done_items} / {total} Fahrten")
+
+    if polyline_data:
+        ensure_estimated_segments_computed(conn, list(polyline_data.keys()))
 
     if total > 0:
         if batches_done > 0:
@@ -6338,7 +6675,7 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
 def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | str | list = True, start_date: str = '',
                     end_date: str = '', log_callback=None, lite_version: bool = False,
                     creator_username: str | None = None, progress_callback=None,
-                    check_stop_callback=None) -> str | None:
+                    check_stop_callback=None, hide_estimated: bool = False) -> str | None:
     if usernames is True:
         usernames = pd.read_sql('SELECT username FROM users', conn)['username'].tolist()
     elif isinstance(usernames, str):
@@ -6447,6 +6784,8 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
         for sid in missing_ids:
             existing_geometries[sid] = new_polylines.get(sid, "")
 
+    estimated_map = ensure_estimated_segments_computed(conn, all_relevant_ids_list)
+
     export_features = []
     user_color_map = {}
     segment_to_trips = defaultdict(list)
@@ -6497,22 +6836,26 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
                 "delay": status_to_delay.get(sid, "Unbekannt"), "loco": status_to_loco.get(sid, "Unbekannt")
             }
 
-            for line in lines:
+            est_lists = estimated_map.get(sid) or []
+            for line_idx, line in enumerate(lines):
+                est_set = set(est_lists[line_idx]) if line_idx < len(est_lists) else set()
                 for j in range(len(line) - 1):
                     p1, p2 = (round(line[j][0], 5), round(line[j][1], 5)), (round(line[j + 1][0], 5),
                                                                             round(line[j + 1][1], 5))
                     if p1 == p2:
                         continue
+                    is_est = (j in est_set)
                     seg = tuple(sorted((p1, p2)))
-                    if trip_info not in segment_to_trips[seg]:
-                        segment_to_trips[seg].append(trip_info)
+                    seg_key = (seg, is_est)
+                    if trip_info not in segment_to_trips[seg_key]:
+                        segment_to_trips[seg_key].append(trip_info)
 
     trip_combo_to_segments = defaultdict(list)
     trip_combo_to_info = {}
 
-    for seg, trips in segment_to_trips.items():
+    for (seg, is_est), trips in segment_to_trips.items():
         trips_sorted = sorted(trips, key=lambda x: x["statusId"])
-        combo_key = tuple(t["statusId"] for t in trips_sorted)
+        combo_key = (tuple(t["statusId"] for t in trips_sorted), is_est)
         trip_combo_to_segments[combo_key].append(seg)
         if combo_key not in trip_combo_to_info:
             trip_combo_to_info[combo_key] = trips_sorted
@@ -6520,6 +6863,7 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
     segment_id_counter = 0
     for combo_key, segments in trip_combo_to_segments.items():
         segment_id_counter += 1
+        _trip_ids_tuple, is_est = combo_key
         trips = trip_combo_to_info[combo_key]
         all_segment_trips = []
         color_counts = {}
@@ -6565,6 +6909,8 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
                     if t['username'] == data['username'] and t['color'] == data['color']:
                         lite_trips.append({'u': t['username'], 'id': t['statusId'], 'l': t['lineName']})
                 props['tr'] = lite_trips
+                if is_est:
+                    props['est'] = 1
             else:
                 props.update({
                     "stroke": data["color"],
@@ -6572,6 +6918,7 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
                     "stroke-opacity": 0.9,
                     "segmentId": segment_id_counter,
                     "count": data["count"],
+                    "isEstimated": is_est,
                     "tripDetails": all_segment_trips,
                     "statusIds": data["statusIds"],
                     "username": data["username"],
@@ -6604,6 +6951,7 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
         file_path = export_dir / f"{names_joined}{date_suffix}_map{lite_suffix}.html"
         geojson_string = json.dumps(feature_collection, ensure_ascii=False, separators=(',', ':'))
         user_colors_json = json.dumps(user_color_map if not is_single_user else {}, ensure_ascii=False)
+        checked_attr = ' checked' if hide_estimated else ''
 
         if lite_version:
             html_content = f"""<!DOCTYPE html>
@@ -6664,27 +7012,44 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
             }});
         }}
 
-        var geojsonLayer = L.geoJSON(geojsonData, {{
-            style: function (feature) {{
-                return {{
-                    color: feature.properties.str, weight: feature.properties.sw,
-                    opacity: 0.9, dashArray: feature.properties.dynamicDashArray,
-                    dashOffset: feature.properties.dynamicDashOffset
-                }};
-            }},
-            onEachFeature: function (feature, layer) {{
-                if (feature.properties && feature.properties.tr) {{
-                    var popupHtml = "<div style='font-family: Arial, sans-serif; min-width: 220px;'>";
-                    popupHtml += "<b style='font-size: 14px;'>" + feature.properties.tr.length + " Fahrt(en) auf dem Abschnitt</b><br>";
-                    popupHtml += "<div style='max-height: 180px; overflow-y: auto; margin-top: 8px; border-top: 1px solid #ccc; padding-top: 5px;'>";
-                    feature.properties.tr.forEach(function(trip) {{
-                        popupHtml += "<span style='color:" + feature.properties.str + "; font-size: 16px;'>&#9608;</span> <b>" + trip.u + ":</b> <a href='https://traewelling.de/status/" + trip.id + "' target='_blank'>" + trip.id + "</a> (" + trip.l + ")<br>";
-                    }});
-                    popupHtml += "</div></div>";
-                    layer.bindPopup(popupHtml);
-                }}
+        var realFeatures = geojsonData.features.filter(function(f) {{ return !f.properties.est; }});
+        var estimatedFeatures = geojsonData.features.filter(function(f) {{ return !!f.properties.est; }});
+
+        var styleFn = function (feature) {{
+            return {{
+                color: feature.properties.str, weight: feature.properties.sw,
+                opacity: 0.9, dashArray: feature.properties.dynamicDashArray,
+                dashOffset: feature.properties.dynamicDashOffset
+            }};
+        }};
+
+        var onEachFn = function (feature, layer) {{
+            if (feature.properties && feature.properties.tr) {{
+                var popupHtml = "<div style='font-family: Arial, sans-serif; min-width: 220px;'>";
+                popupHtml += "<b style='font-size: 14px;'>" + feature.properties.tr.length + " Fahrt(en) auf dem Abschnitt</b><br>";
+                popupHtml += "<div style='max-height: 180px; overflow-y: auto; margin-top: 8px; border-top: 1px solid #ccc; padding-top: 5px;'>";
+                feature.properties.tr.forEach(function(trip) {{
+                    popupHtml += "<span style='color:" + feature.properties.str + "; font-size: 16px;'>&#9608;</span> <b>" + trip.u + ":</b> <a href='https://traewelling.de/status/" + trip.id + "' target='_blank'>" + trip.id + "</a> (" + trip.l + ")<br>";
+                }});
+                popupHtml += "</div></div>";
+                layer.bindPopup(popupHtml);
             }}
+        }};
+
+        var realLayer = L.geoJSON(realFeatures, {{
+            style: styleFn,
+            onEachFeature: onEachFn
         }}).addTo(map);
+
+        var estimatedLayer = L.geoJSON(estimatedFeatures, {{
+            style: styleFn,
+            onEachFeature: onEachFn
+        }});
+
+        var initialHideEst = {'true' if hide_estimated else 'false'};
+        if (!initialHideEst && estimatedFeatures.length > 0) {{
+            estimatedLayer.addTo(map);
+        }}
 
         var controlBox = L.control({{position: 'topright'}});
         controlBox.onAdd = function (map) {{
@@ -6699,10 +7064,24 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
                 legendHtml += '</div></div>';
                 div.innerHTML += legendHtml;
             }}
+            var estCtrlHtml = '<div class="info legend" style="padding: 8px 10px;">';
+            estCtrlHtml += '<label style="font-size:12.5px; cursor:pointer; display:flex; align-items:center; gap:6px;"><input type="checkbox" id="liteHideEstimated"{checked_attr} onchange="toggleLiteEstimated()"> Geschätzte Abschnitte ausblenden</label>';
+            estCtrlHtml += '</div>';
+            div.innerHTML += estCtrlHtml;
             L.DomEvent.disableClickPropagation(div);
             return div;
         }};
         controlBox.addTo(map);
+
+        window.toggleLiteEstimated = function() {{
+            var cb = document.getElementById('liteHideEstimated');
+            if (!cb) return;
+            if (cb.checked) {{
+                if (map.hasLayer(estimatedLayer)) map.removeLayer(estimatedLayer);
+            }} else {{
+                if (!map.hasLayer(estimatedLayer)) map.addLayer(estimatedLayer);
+            }}
+        }};
 
         window.toggleLegend = function() {{
             var content = document.getElementById('legend-content');
@@ -6714,7 +7093,14 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
             }}
         }};
 
-        if (geojsonData.features.length > 0) {{ map.fitBounds(geojsonLayer.getBounds()); }}
+        var initBounds = L.latLngBounds([]);
+        if (realFeatures.length > 0 && realLayer.getBounds().isValid()) {{
+            initBounds.extend(realLayer.getBounds());
+        }}
+        if (!initialHideEst && estimatedFeatures.length > 0 && estimatedLayer.getBounds().isValid()) {{
+            initBounds.extend(estimatedLayer.getBounds());
+        }}
+        if (initBounds.isValid()) {{ map.fitBounds(initBounds); }}
     </script>
 </body>
 </html>"""
@@ -6792,6 +7178,8 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
         }}
 
         function renderMap() {{
+            var hideEstEl = document.getElementById('filterHideEstimated');
+            var hideEst = hideEstEl && hideEstEl.checked;
             var userFilter = getSelectedValues('filterUser');
             var catFilter = getSelectedValues('filterCategory');
             var opFilter = getSelectedValues('filterOperator');
@@ -6806,7 +7194,8 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
 
             var visibleFeatures = geojsonData.features.filter(function(feature) {{
                 var p = feature.properties;
-                return (userFilter.includes('all') || userFilter.includes(p.username)) &&
+                return (!hideEst || !p.isEstimated) &&
+                       (userFilter.includes('all') || userFilter.includes(p.username)) &&
                        (catFilter.includes('all') || p.categories.some(c => catFilter.includes(c))) &&
                        (opFilter.includes('all') || p.operators.some(o => opFilter.includes(o))) &&
                        (busFilter.includes('all') || p.businesses.some(b => busFilter.includes(b))) &&
@@ -6920,6 +7309,7 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
             var filterHtml = '<div class="filter-box">';
             filterHtml += '<div class="filter-header" id="filter-header" onclick="toggleFilter()">Karten-Filter ◀</div>';
             filterHtml += '<div class="filter-content" id="filter-content">';
+            filterHtml += '<label style="font-weight:normal; margin-top:4px; margin-bottom:8px; display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" id="filterHideEstimated"{checked_attr} onchange="renderMap()"> Geschätzte Abschnitte ausblenden</label>';
             filterHtml += '<span class="filter-hint">Klicke in ein Feld, um Optionen auszuwählen.<br>Lässt du es leer, wird alles angezeigt.</span>';
             filterHtml += '<label>User</label><select id="filterUser" multiple>';
             Array.from(allUsers).sort().forEach(u => {{ filterHtml += '<option value="'+u+'">'+u+'</option>'; }});
@@ -6981,7 +7371,7 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
         }}
 
         renderMap();
-        if (geojsonData.features.length > 0) {{ map.fitBounds(geojsonLayer.getBounds()); }}
+        if (geojsonData.features.length > 0 && geojsonLayer && geojsonLayer.getBounds().isValid()) {{ map.fitBounds(geojsonLayer.getBounds()); }}
     </script>
 </body>
 </html>"""
@@ -9083,6 +9473,1425 @@ def process_ai_chat_turn(conn: sqlite3.Connection, creator: str, chat_id: str, u
         }
 
 
+# ==========================================
+# SOCIAL-MEDIA RECAP STUDIO (v11)
+# ==========================================
+
+RECAP_DESIGNS = {
+    "bento_light": {
+        "id": "bento_light",
+        "name": "Modulares Bento-Grid Hell",
+        "aspect": "9:16",
+        "size": "1080×1920",
+        "mode": "single",
+        "min_users": 1,
+        "max_users": 1,
+        "partner": "bento_team_light",
+        "desc": "Helles App-Design mit Bento-Kacheln, Donut & Verlauf",
+    },
+    "midnight_story": {
+        "id": "midnight_story",
+        "name": "Midnight Neon Story",
+        "aspect": "9:16",
+        "size": "1080×1920",
+        "mode": "single",
+        "min_users": 1,
+        "max_users": 1,
+        "partner": "versus_battle",
+        "desc": "Dunkles Story-Design mit Neon-Akzenten & Top-Listen",
+    },
+    "bahnhofstafel": {
+        "id": "bahnhofstafel",
+        "name": "Bahnhofs-Abfahrtstafel",
+        "aspect": "4:5",
+        "size": "1080×1350",
+        "mode": "single",
+        "min_users": 1,
+        "max_users": 1,
+        "partner": "zugverband_tafel",
+        "desc": "Klassische blaue FIA-Anzeigetafel mit Bahnhofsuhr",
+    },
+    "fahrkarte": {
+        "id": "fahrkarte",
+        "name": "Retro-Fahrkarte",
+        "aspect": "4:5",
+        "size": "1080×1350",
+        "mode": "single",
+        "min_users": 1,
+        "max_users": 1,
+        "partner": "gruppenkarte",
+        "desc": "Boarding-Pass-Optik mit Länderstempeln & Barcode",
+    },
+    "map_poster": {
+        "id": "map_poster",
+        "name": "Strava-Style Streckenkarte",
+        "aspect": "1:1",
+        "size": "1200×1200",
+        "mode": "single",
+        "min_users": 1,
+        "max_users": 1,
+        "partner": "team_map_poster",
+        "desc": "Quadratisches Netz-Poster mit leuchtenden Polylines",
+    },
+    "versus_battle": {
+        "id": "versus_battle",
+        "name": "Duo Versus / Head-to-Head",
+        "aspect": "9:16",
+        "size": "1080×1920",
+        "mode": "multi",
+        "min_users": 2,
+        "max_users": 2,
+        "partner": "midnight_story",
+        "desc": "Direktes 1-gegen-1-Duell (nur für genau 2 User)",
+    },
+    "team_map_poster": {
+        "id": "team_map_poster",
+        "name": "Team Streckenkarte & Überlappung",
+        "aspect": "1:1",
+        "size": "1200×1200",
+        "mode": "multi",
+        "min_users": 2,
+        "max_users": 4,
+        "partner": "map_poster",
+        "desc": "Alle Strecken in User-Farben + geteilte Fahrten in Gold",
+    },
+    "zugverband_tafel": {
+        "id": "zugverband_tafel",
+        "name": "Team-Abfahrtstafel / Zugverband",
+        "aspect": "4:5",
+        "size": "1080×1350",
+        "mode": "multi",
+        "min_users": 2,
+        "max_users": 4,
+        "partner": "bahnhofstafel",
+        "desc": "Team-Ranking & gemeinsame Kennzahlen im Bahnsteig-Stil",
+    },
+    "gruppenkarte": {
+        "id": "gruppenkarte",
+        "name": "Gruppen-Fahrkarte",
+        "aspect": "4:5",
+        "size": "1080×1350",
+        "mode": "multi",
+        "min_users": 2,
+        "max_users": 4,
+        "partner": "fahrkarte",
+        "desc": "Gruppenticket mit Einzelkarten & Vergleichsdiagramm",
+    },
+    "bento_team_light": {
+        "id": "bento_team_light",
+        "name": "Modulares Team-Bento Hell",
+        "aspect": "9:16",
+        "size": "1080×1920",
+        "mode": "multi",
+        "min_users": 2,
+        "max_users": 4,
+        "partner": "bento_light",
+        "desc": "Helles Team-Bento mit User-Karten, Chart & Listen",
+    },
+}
+
+RECAP_DESIGN_PARTNERS = {k: v["partner"] for k, v in RECAP_DESIGNS.items()}
+
+RECAP_CATALOG = {
+    "kpis": [
+        {"id": "distance_km", "label": "Zurückgelegte Distanz (km)", "bases": ["total", "per_active_day", "per_trip"], "multi_only": False},
+        {"id": "straight_line_km", "label": "Luftlinie (km)", "bases": ["total", "per_active_day", "per_trip"], "multi_only": False},
+        {"id": "duration", "label": "Reine Fahrzeit", "bases": ["total", "per_active_day", "per_trip"], "multi_only": False},
+        {"id": "trips", "label": "Anzahl Check-ins / Fahrten", "bases": ["total", "per_active_day"], "multi_only": False},
+        {"id": "avg_speed", "label": "Durchschnittsgeschwindigkeit (km/h)", "bases": ["total"], "multi_only": False},
+        {"id": "unique_stops", "label": "Besuchte Haltestellen", "bases": ["total"], "supports_include_via": True, "multi_only": False},
+        {"id": "unique_lines", "label": "Befahrene Linien", "bases": ["total"], "multi_only": False},
+        {"id": "unique_operators", "label": "Verkehrsunternehmen / Betreiber", "bases": ["total"], "multi_only": False},
+        {"id": "unique_countries", "label": "Besuchte Länder", "bases": ["total"], "multi_only": False},
+        {"id": "punctuality", "label": "Pünktlichkeitsquote (%)", "bases": ["total"], "supports_threshold": True, "multi_only": False},
+        {"id": "avg_arrival_delay", "label": "Ø Ankunftsverspätung (Min.)", "bases": ["total"], "multi_only": False},
+        {"id": "total_delay_account", "label": "Verspätungs-Konto (Summe)", "bases": ["total"], "multi_only": False},
+        {"id": "action_radius", "label": "Aktionsradius (km)", "bases": ["total"], "multi_only": False},
+        {"id": "detour_factor", "label": "Umwegfaktor", "bases": ["total"], "multi_only": False},
+        {"id": "tracking_gap", "label": "Tracking-Lücke (%)", "bases": ["total"], "multi_only": False},
+        {"id": "points", "label": "Träwelling-Punkte (+ Likes)", "bases": ["total", "per_active_day", "per_trip"], "multi_only": False},
+        {"id": "co2_saved", "label": "Geschätzte CO₂-Ersparnis vs. PKW", "bases": ["total", "per_active_day", "per_trip"], "multi_only": False},
+        {"id": "avg_inter_stops", "label": "Ø Zwischenhalte pro Fahrt", "bases": ["total"], "multi_only": False},
+        {"id": "night_owl_share", "label": "Nachteulen-Anteil (22–05 Uhr)", "bases": ["total"], "multi_only": False},
+        {"id": "realtime_share", "label": "Echtzeitdaten-Quote (%)", "bases": ["total"], "multi_only": False},
+        {"id": "shared_distance_km", "label": "Gemeinsam im Zug (km)", "bases": ["total"], "multi_only": True},
+        {"id": "shared_trips_count", "label": "Gemeinsame Fahrten (Anzahl)", "bases": ["total"], "multi_only": True},
+        {"id": "shared_duration", "label": "Gemeinsame Fahrzeit", "bases": ["total"], "multi_only": True},
+        {"id": "common_stops_count", "label": "Gemeinsame Haltestellen", "bases": ["total"], "multi_only": True},
+        {"id": "common_lines_count", "label": "Gemeinsame Linien", "bases": ["total"], "multi_only": True},
+        {"id": "team_overlap_pct", "label": "Team-Überlappung (% km)", "bases": ["total"], "multi_only": True},
+    ],
+    "lists": [
+        {"id": "top_lines", "label": "Top Linien", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_stops", "label": "Top Haltestellen", "bases": ["trips"], "supports_include_via": True, "multi_only": False},
+        {"id": "top_operators", "label": "Top Betreiber", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_locos", "label": "Top Baureihen", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_vehicles", "label": "Top Fahrzeuge / Triebzüge", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_countries", "label": "Top Länder", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_cities", "label": "Top Städte", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_states", "label": "Top Bundesländer / Regionen", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_connections", "label": "Top Verbindungen", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_business", "label": "Fahrtgründe (Privat/Arbeitsweg/Geschäftlich)", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_tickets", "label": "Top Tickets", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "top_clients", "label": "Check-in-Clients", "bases": ["trips", "distance_km"], "multi_only": False},
+        {"id": "common_stops", "label": "Gemeinsame Top-Haltestellen", "bases": ["trips"], "multi_only": True},
+        {"id": "shared_lines", "label": "Gemeinsame Top-Linien", "bases": ["distance_km", "duration", "trips"], "multi_only": True},
+        {"id": "user_leaderboard", "label": "Team-Ranking", "bases": ["distance_km", "duration", "trips"], "multi_only": True},
+    ],
+    "charts": [
+        {"id": "auto", "label": "Auto (< 10 Monate = Wochentag, sonst Monat)"},
+        {"id": "weekday", "label": "Wochentage (Mo–So)"},
+        {"id": "monthly", "label": "Monate (Jan–Dez)"},
+        {"id": "time_of_day", "label": "Tageszeiten (Nacht / Morgen / Mittag / …)"},
+        {"id": "category_bars", "label": "Verkehrsmittel-Balken"},
+    ],
+    "chart_bases": [
+        {"id": "distance_km", "label": "Strecke (km)"},
+        {"id": "duration_h", "label": "Fahrzeit (Std.)"},
+        {"id": "trips", "label": "Fahrten"},
+        {"id": "avg_delay", "label": "Ø Verspätung (Min.)"},
+        {"id": "points", "label": "Punkte"},
+    ],
+    "highlights": [
+        {"id": "longest_trip_km", "label": "Längste Einzelfahrt (Strecke)", "bases": [], "multi_only": False},
+        {"id": "longest_trip_duration", "label": "Zeitlich längste Einzelfahrt (Dauer)", "bases": [], "multi_only": False},
+        {"id": "fastest_trip", "label": "Schnellste Einzelfahrt (km/h)", "bases": [], "multi_only": False},
+        {"id": "busiest_day", "label": "Aktivster Tag", "bases": ["distance_km", "duration", "trips"], "multi_only": False},
+        {"id": "max_delay_trip", "label": "Verspätungs-Rekord", "bases": [], "multi_only": False},
+        {"id": "geo_extrema", "label": "Geografische Extrema (Nord / Süd)", "bases": [], "multi_only": False},
+        {"id": "longest_shared_trip", "label": "Längste gemeinsame Fahrt", "bases": [], "multi_only": True},
+        {"id": "most_common_hub", "label": "Häufigster Team-Treffpunkt", "bases": [], "multi_only": True},
+    ],
+    "gauges": [
+        {"id": "punctuality_donut", "label": "Pünktlichkeits-Donut", "bases": [], "supports_threshold": True},
+        {"id": "realtime_donut", "label": "Echtzeitdaten-Quote", "bases": []},
+        {"id": "category_mix", "label": "Verkehrsmittel-Mix", "bases": ["distance_km", "duration", "trips"]},
+        {"id": "business_mix", "label": "Fahrtgrund-Mix", "bases": ["distance_km", "duration", "trips"]},
+    ],
+    "map_color_modes": [
+        {"id": "category", "label": "Nach Verkehrsmittel", "multi_only": False},
+        {"id": "line_color", "label": "Nach Linienfarbe", "multi_only": False},
+        {"id": "user", "label": "Nach User + Gemeinsam in Gold", "multi_only": True},
+    ],
+}
+
+DEFAULT_DESIGN_SLOTS = {
+    "bento_light": {
+        "hero": {"metric": "distance_km", "basis": "total"},
+        "kpi_1": {"metric": "trips", "basis": "total"},
+        "kpi_2": {"metric": "duration", "basis": "total"},
+        "chart_main": {"chart_type": "auto", "basis": "distance_km"},
+        "gauge_left": {"metric": "punctuality_donut", "threshold": 6},
+        "bars_right": {"metric": "category_mix", "basis": "distance_km"},
+        "list_left": {"list_type": "top_stops", "basis": "trips", "include_via": False},
+        "list_right": {"list_type": "top_locos", "basis": "distance_km"},
+        "highlight_bottom": {"highlight_type": "longest_trip_km"},
+    },
+    "midnight_story": {
+        "hero": {"metric": "distance_km", "basis": "total"},
+        "kpi_1": {"metric": "trips", "basis": "total"},
+        "kpi_2": {"metric": "duration", "basis": "total"},
+        "kpi_3": {"metric": "unique_stops", "basis": "total"},
+        "kpi_4": {"metric": "unique_lines", "basis": "total"},
+        "cat_mix": {"metric": "category_mix", "basis": "distance_km"},
+        "list_left": {"list_type": "top_lines", "basis": "distance_km"},
+        "list_right": {"list_type": "top_stops", "basis": "trips"},
+        "highlight_bottom": {"highlight_type": "longest_trip_km"},
+    },
+    "bahnhofstafel": {
+        "row_1": {"metric": "distance_km", "basis": "total"},
+        "row_2": {"metric": "trips", "basis": "total"},
+        "row_3": {"list_type": "top_lines", "basis": "distance_km"},
+        "row_4": {"list_type": "top_stops", "basis": "trips"},
+        "row_5": {"list_type": "top_operators", "basis": "distance_km"},
+        "row_6": {"list_type": "top_locos", "basis": "distance_km"},
+        "row_7": {"metric": "punctuality", "threshold": 6},
+        "highlight_ticker": {"highlight_type": "longest_trip_km"},
+    },
+    "fahrkarte": {
+        "hero": {"metric": "distance_km", "basis": "total"},
+        "meta_1": {"metric": "trips", "basis": "total"},
+        "meta_2": {"metric": "duration", "basis": "total"},
+        "meta_3": {"metric": "unique_stops", "basis": "total"},
+        "meta_4": {"metric": "points", "basis": "total"},
+        "meta_5": {"metric": "punctuality", "threshold": 6},
+        "meta_6": {"metric": "detour_factor", "basis": "total"},
+        "stamps": {"list_type": "top_countries", "basis": "trips"},
+        "chart_main": {"chart_type": "auto", "basis": "distance_km"},
+        "highlight_bottom": {"highlight_type": "longest_trip_km"},
+    },
+    "map_poster": {
+        "map_canvas": {"color_mode": "category", "show_labels": True},
+        "kpi_1": {"metric": "distance_km", "basis": "total"},
+        "kpi_2": {"metric": "duration", "basis": "total"},
+        "kpi_3": {"metric": "trips", "basis": "total"},
+        "kpi_4": {"metric": "unique_stops", "basis": "total"},
+        "highlight_footer": {"highlight_type": "longest_trip_km"},
+    },
+    "versus_battle": {
+        "vs_row_1": {"metric": "distance_km", "basis": "total"},
+        "vs_row_2": {"metric": "trips", "basis": "total"},
+        "vs_row_3": {"metric": "duration", "basis": "total"},
+        "vs_row_4": {"metric": "unique_stops", "basis": "total"},
+        "vs_row_5": {"metric": "avg_speed", "basis": "total"},
+        "vs_row_6": {"metric": "punctuality", "threshold": 6},
+        "highlight_shared": {"highlight_type": "longest_shared_trip"},
+    },
+    "team_map_poster": {
+        "map_canvas": {"color_mode": "user", "show_labels": True},
+        "shared_kpi": {"metric": "shared_distance_km", "basis": "total"},
+        "team_summary": {"metric": "distance_km", "basis": "total"},
+        "highlight_footer": {"highlight_type": "longest_shared_trip"},
+    },
+    "zugverband_tafel": {
+        "syn_row_1": {"metric": "shared_distance_km", "basis": "total"},
+        "syn_row_2": {"metric": "distance_km", "basis": "total"},
+        "syn_row_3": {"list_type": "common_stops", "basis": "trips"},
+        "syn_row_4": {"list_type": "shared_lines", "basis": "distance_km"},
+        "highlight_ticker": {"highlight_type": "longest_shared_trip"},
+    },
+    "gruppenkarte": {
+        "hero_left": {"metric": "distance_km", "basis": "total"},
+        "hero_right": {"metric": "shared_distance_km", "basis": "total"},
+        "chart_main": {"chart_type": "auto", "basis": "distance_km"},
+        "highlight_bottom": {"highlight_type": "longest_shared_trip"},
+    },
+    "bento_team_light": {
+        "hero": {"metric": "distance_km", "basis": "total"},
+        "highlight_shared": {"highlight_type": "longest_shared_trip"},
+        "chart_main": {"chart_type": "auto", "basis": "distance_km"},
+        "list_left": {"list_type": "common_stops", "basis": "trips"},
+        "list_right": {"list_type": "shared_lines", "basis": "distance_km"},
+    },
+}
+
+
+def get_default_recap_settings(username: str = "") -> dict:
+    cur_year = datetime.now().year
+    return {
+        "last_state": {
+            "users": [username] if username else [],
+            "design_single": "bento_light",
+            "design_multi": "bento_team_light",
+            "date_preset": "year_cur",
+            "start_date": f"{cur_year}-01-01",
+            "end_date": f"{cur_year}-12-31",
+            "include_via_stops": False,
+            "hide_home_stops": False,
+            "hide_username": False,
+            "custom_display_name": "",
+            "custom_subtitle": "",
+        },
+        "design_slots": json.loads(json.dumps(DEFAULT_DESIGN_SLOTS)),
+    }
+
+
+def _merge_recap_settings(parsed: dict, username: str = "") -> dict:
+    defaults = get_default_recap_settings(username)
+    if not isinstance(parsed, dict):
+        return defaults
+    last_in = parsed.get("last_state") if isinstance(parsed.get("last_state"), dict) else {}
+    last_out = dict(defaults["last_state"])
+    for k in last_out:
+        if k in last_in:
+            last_out[k] = last_in[k]
+    if not isinstance(last_out.get("users"), list) or not last_out["users"]:
+        last_out["users"] = [username] if username else []
+    else:
+        last_out["users"] = [str(u).strip() for u in last_out["users"] if str(u).strip()][:4]
+
+    if last_out.get("design_single") not in RECAP_DESIGNS or RECAP_DESIGNS[last_out["design_single"]]["mode"] != "single":
+        last_out["design_single"] = "bento_light"
+    if last_out.get("design_multi") not in RECAP_DESIGNS or RECAP_DESIGNS[last_out["design_multi"]]["mode"] != "multi":
+        last_out["design_multi"] = "bento_team_light"
+
+    slots_in = parsed.get("design_slots") if isinstance(parsed.get("design_slots"), dict) else {}
+    slots_out = json.loads(json.dumps(DEFAULT_DESIGN_SLOTS))
+    for did, d_slots in slots_in.items():
+        if did in slots_out and isinstance(d_slots, dict):
+            for sid, scfg in d_slots.items():
+                if isinstance(scfg, dict):
+                    slots_out[did][sid] = scfg
+    return {"last_state": last_out, "design_slots": slots_out}
+
+
+def get_user_recap_settings(conn: sqlite3.Connection, username: str) -> dict:
+    if not username:
+        return get_default_recap_settings("")
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT recap_settings FROM user_login_data WHERE owner = ?", (username,))
+        row = cursor.fetchone()
+    except sqlite3.OperationalError:
+        return get_default_recap_settings(username)
+    if row and row[0]:
+        try:
+            parsed = json.loads(row[0])
+            return _merge_recap_settings(parsed, username)
+        except Exception:
+            pass
+    return get_default_recap_settings(username)
+
+
+def save_user_recap_settings(conn: sqlite3.Connection, username: str, settings_dict: dict) -> dict:
+    merged = _merge_recap_settings(settings_dict, username)
+    cursor = conn.cursor()
+    settings_json = json.dumps(merged, ensure_ascii=True)
+    cursor.execute(
+        """INSERT INTO user_login_data (owner, recap_settings, last_updated)
+           VALUES (?, ?, ?)
+           ON CONFLICT(owner) DO UPDATE SET
+               recap_settings = excluded.recap_settings""",
+        (username, settings_json, datetime.now().isoformat()),
+    )
+    conn.commit()
+    return merged
+
+
+_RECAP_DATASET_CACHE: dict[tuple, tuple[float, dict]] = {}
+_RECAP_DATASET_CACHE_LOCK = threading.Lock()
+_RECAP_SPEED_LIMITS = {
+    "Fernverkehr": 350.0,
+    "Regionalzug": 250.0,
+    "S-Bahn": 160.0,
+    "U-Bahn": 120.0,
+    "Tram": 100.0,
+    "Bus": 130.0,
+    "Fähre": 100.0,
+    "Taxi": 200.0,
+    "Igitt ein Flugzeug": 1200.0,
+}
+_RECAP_BUSINESS_LABELS = {0: "Privat", 1: "Geschäftlich", 2: "Arbeitsweg"}
+_RECAP_BUSINESS_MAP = {
+    "0": "Privat",
+    "1": "Geschäftlich",
+    "2": "Arbeitsweg",
+    "privat": "Privat",
+    "private": "Privat",
+    "geschäftlich": "Geschäftlich",
+    "geschaeftlich": "Geschäftlich",
+    "business": "Geschäftlich",
+    "arbeitsweg": "Arbeitsweg",
+    "commute": "Arbeitsweg",
+}
+_RECAP_BUSINESS_COLORS = {"Privat": "#0055A4", "Geschäftlich": "#6F42C1", "Arbeitsweg": "#10B981"}
+
+
+def _recap_business_label(val) -> str:
+    if val is None or val == "":
+        return "Privat"
+    key = str(val).strip().lower()
+    return _RECAP_BUSINESS_MAP.get(key, "Privat")
+
+
+def _recap_clean_text(val) -> str:
+    if val is None:
+        return ""
+    cleaned = re.sub(r"[\U00010000-\U0010FFFF]", "", str(val))
+    cleaned = cleaned.replace("\u200d", "").replace("\ufe0f", "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _recap_de_date(iso_str: str) -> str:
+    try:
+        return datetime.strptime(str(iso_str)[:10], "%Y-%m-%d").strftime("%d.%m.%Y")
+    except Exception:
+        return str(iso_str or "")
+
+
+def _recap_calc_effective_months(start_date: str, end_date: str, min_d: str, max_d: str) -> int:
+    s_iso = (start_date or min_d or "")[:10]
+    e_iso = (end_date or max_d or "")[:10]
+    try:
+        sd = datetime.strptime(s_iso, "%Y-%m-%d")
+        ed = datetime.strptime(e_iso, "%Y-%m-%d")
+        if ed < sd:
+            sd, ed = ed, sd
+        return max(1, (ed.year - sd.year) * 12 + (ed.month - sd.month) + 1)
+    except Exception:
+        return 12
+
+
+def _recap_parse_local_dt(ts_str: str, tz_name: str | None = None) -> datetime | None:
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+        target_tz = ZoneInfo(tz_name) if tz_name else ZoneInfo("Europe/Berlin")
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=target_tz)
+        return dt.astimezone(target_tz)
+    except Exception:
+        try:
+            dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+            return dt.astimezone(ZoneInfo("Europe/Berlin")) if dt.tzinfo else dt
+        except Exception:
+            return None
+
+
+def _recap_haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _recap_compute_action_radius(hub_pts: list[tuple[float, float, int]]) -> float:
+    if len(hub_pts) <= 1:
+        return 0.0
+    h_lat, h_lon, _ = hub_pts[0]
+    rel_sum = 0.0
+    v_sum = 0
+    for lat, lon, cnt in hub_pts[1:]:
+        d_m = _recap_haversine_km(h_lat, h_lon, lat, lon) * 1000.0
+        rel_sum += cnt * math.sqrt(d_m) / 1000.0
+        v_sum += cnt
+    if v_sum <= 0:
+        return 0.0
+    r_val = rel_sum / v_sum
+    return round((r_val ** 2) * 1000.0, 1)
+
+
+def _recap_agg_user_stats(
+    rows: list[sqlite3.Row],
+    stop_direct: list[tuple[int, str, float | None, float | None, str, str, int]],
+    stop_via_count: int,
+    include_countries_set: set[str],
+    include_cities_set: set[str],
+) -> dict:
+    total_trips = len(rows)
+    total_dist_m = 0.0
+    total_straight_m = 0.0
+    total_dur_min = 0
+    total_pts = 0
+    total_likes = 0
+    total_inter_stops = 0
+    tracking_gap_m = 0.0
+    rt_cnt = 0
+    delay_sum = 0.0
+    pos_delay_sum = 0.0
+    p_le0 = p_lt3 = p_lt6 = p_lt15 = 0
+    night_owl_cnt = 0
+    lines_set: set[str] = set()
+    ops_set: set[str] = set()
+    days_set: set[str] = set()
+    cat_agg: dict[str, dict] = defaultdict(lambda: {"km": 0.0, "duration_min": 0, "trips": 0})
+    biz_agg: dict[str, dict] = defaultdict(lambda: {"km": 0.0, "duration_min": 0, "trips": 0})
+    line_agg: dict[str, dict] = defaultdict(lambda: {"km": 0.0, "duration_min": 0, "trips": 0, "color": None})
+    op_agg: dict[str, dict] = defaultdict(lambda: {"km": 0.0, "duration_min": 0, "trips": 0})
+    loco_agg: dict[str, dict] = defaultdict(lambda: {"km": 0.0, "duration_min": 0, "trips": 0})
+
+    for r in rows:
+        dist_m = float(r["distance"] or 0.0)
+        straight_m = float(r["distanceStraightLine"] or 0.0)
+        dur = int(r["durationReal"] or 0)
+        total_dist_m += dist_m
+        total_straight_m += straight_m
+        total_dur_min += dur
+        total_pts += int(r["points"] or 0)
+        total_likes += int(r["likes"] or 0)
+        total_inter_stops += int(r["interStopsNumber"] or 0)
+        tracking_gap_m += max(0.0, float(r["distanceToPrevJourney"] or 0.0))
+
+        op = _recap_clean_text(r["operatorName"])
+        ln = _recap_clean_text(r["lineName"]) or "Unbekannt"
+        cat = _recap_clean_text(r["category"]) or "Sonstige"
+        lines_set.add(f"{op}||{ln}")
+        if op and op != "Unknown Operator":
+            ops_set.add(op)
+            op_agg[op]["km"] += dist_m / 1000.0
+            op_agg[op]["duration_min"] += dur
+            op_agg[op]["trips"] += 1
+
+        line_agg[ln]["km"] += dist_m / 1000.0
+        line_agg[ln]["duration_min"] += dur
+        line_agg[ln]["trips"] += 1
+        if not line_agg[ln]["color"] and r["routeColor"]:
+            line_agg[ln]["color"] = str(r["routeColor"]).strip()
+
+        lc = _recap_clean_text(r["locomotiveClass"])
+        if lc and lc != "N/A":
+            loco_agg[lc]["km"] += dist_m / 1000.0
+            loco_agg[lc]["duration_min"] += dur
+            loco_agg[lc]["trips"] += 1
+
+        cat_agg[cat]["km"] += dist_m / 1000.0
+        cat_agg[cat]["duration_min"] += dur
+        cat_agg[cat]["trips"] += 1
+
+        b_lbl = _recap_business_label(r["business"])
+        biz_agg[b_lbl]["km"] += dist_m / 1000.0
+        biz_agg[b_lbl]["duration_min"] += dur
+        biz_agg[b_lbl]["trips"] += 1
+
+        dep_iso = r["departureFinal"] or r["departurePlanned"] or ""
+        if dep_iso:
+            days_set.add(str(dep_iso)[:10])
+        loc_dt = _recap_parse_local_dt(dep_iso, r["otz"])
+        if loc_dt and (loc_dt.hour >= 22 or loc_dt.hour < 5):
+            night_owl_cnt += 1
+
+        if int(r["realtimeAvailability"] or 0) == 1:
+            rt_cnt += 1
+            ad = float(r["arrivalDelay"] or 0.0)
+            delay_sum += ad
+            if ad > 0:
+                pos_delay_sum += ad
+            if ad <= 0:
+                p_le0 += 1
+            if ad < 3:
+                p_lt3 += 1
+            if ad < 6:
+                p_lt6 += 1
+            if ad < 15:
+                p_lt15 += 1
+
+    dist_km = total_dist_m / 1000.0
+    straight_km = total_straight_m / 1000.0
+    avg_speed = (dist_km / (total_dur_min / 60.0)) if total_dur_min > 0 else 0.0
+    detour = (dist_km / straight_km) if straight_km > 0 else 1.0
+    tracking_gap_km = tracking_gap_m / 1000.0
+    tracking_gap_pct = (100.0 * tracking_gap_km / dist_km) if dist_km > 0 else 0.0
+    rt_pct = (100.0 * rt_cnt / total_trips) if total_trips > 0 else 0.0
+    avg_delay = (delay_sum / rt_cnt) if rt_cnt > 0 else 0.0
+    p_map = {
+        "0": (100.0 * p_le0 / rt_cnt) if rt_cnt > 0 else 0.0,
+        "3": (100.0 * p_lt3 / rt_cnt) if rt_cnt > 0 else 0.0,
+        "6": (100.0 * p_lt6 / rt_cnt) if rt_cnt > 0 else 0.0,
+        "15": (100.0 * p_lt15 / rt_cnt) if rt_cnt > 0 else 0.0,
+    }
+    eco_km = sum(v["km"] for k, v in cat_agg.items() if k not in ("Igitt ein Flugzeug", "Taxi"))
+    co2_saved_kg = eco_km * 0.120
+
+    hub_pts = [(lat, lon, cnt) for _, _, lat, lon, _, _, cnt in stop_direct if lat is not None and lon is not None]
+    action_radius = _recap_compute_action_radius(hub_pts)
+
+    top_line_item = max(line_agg.items(), key=lambda kv: kv[1]["km"], default=None)
+    top_op_item = max(op_agg.items(), key=lambda kv: kv[1]["km"], default=None)
+    top_loco_item = max(loco_agg.items(), key=lambda kv: kv[1]["km"], default=None)
+    top_stop_item = stop_direct[0] if stop_direct else None
+
+    cats_list = sorted(
+        [{"name": k, "km": round(v["km"], 1), "duration_min": v["duration_min"], "trips": v["trips"]} for k, v in cat_agg.items()],
+        key=lambda x: x["km"],
+        reverse=True,
+    )
+    biz_list = sorted(
+        [{"name": k, "km": round(v["km"], 1), "duration_min": v["duration_min"], "trips": v["trips"], "color": _RECAP_BUSINESS_COLORS.get(k, "#64748B")} for k, v in biz_agg.items()],
+        key=lambda x: x["km"],
+        reverse=True,
+    )
+
+    return {
+        "total_trips": total_trips,
+        "total_distance_km": round(dist_km, 2),
+        "straight_line_km": round(straight_km, 2),
+        "total_duration_min": total_dur_min,
+        "avg_speed_kmh": round(avg_speed, 2),
+        "detour_factor": round(detour, 2),
+        "unique_stops": len(stop_direct),
+        "unique_stops_via": int(stop_via_count),
+        "unique_lines": len(lines_set),
+        "unique_operators": len(ops_set),
+        "unique_countries": len(include_countries_set),
+        "unique_cities": len(include_cities_set),
+        "active_days": len(days_set),
+        "total_points": total_pts,
+        "total_likes": total_likes,
+        "realtime_count": rt_cnt,
+        "realtime_pct": round(rt_pct, 2),
+        "avg_arrival_delay": round(avg_delay, 2),
+        "total_positive_delay_min": int(round(pos_delay_sum)),
+        "punctuality_by_threshold": p_map,
+        "punctual_under_6_pct": round(p_map["6"], 2),
+        "action_radius_km": action_radius,
+        "tracking_gap_km": round(tracking_gap_km, 1),
+        "tracking_gap_pct": round(tracking_gap_pct, 2),
+        "co2_saved_kg": round(co2_saved_kg, 1),
+        "avg_inter_stops": round((total_inter_stops / total_trips) if total_trips > 0 else 0.0, 2),
+        "night_owl_count": night_owl_cnt,
+        "night_owl_pct": round((100.0 * night_owl_cnt / total_trips) if total_trips > 0 else 0.0, 2),
+        "top_line": (top_line_item[0], round(top_line_item[1]["km"], 1), top_line_item[1]["trips"]) if top_line_item else ("-", 0.0, 0),
+        "top_stop": (top_stop_item[1], top_stop_item[6]) if top_stop_item else ("-", 0),
+        "top_operator": (top_op_item[0], round(top_op_item[1]["km"], 1)) if top_op_item else ("-", 0.0),
+        "top_loco": (top_loco_item[0], round(top_loco_item[1]["km"], 1)) if top_loco_item else ("-", 0.0),
+        "categories": cats_list,
+        "business_mix": biz_list,
+    }
+
+
+def build_recap_dataset(
+    conn: sqlite3.Connection,
+    creator: str,
+    usernames: list[str] | tuple[str, ...],
+    start_date: str = "",
+    end_date: str = "",
+    config: dict | None = None,
+) -> dict:
+    """Erstellt ein vollständiges, streng sichtbarkeitsgefiltertes Recap-Dataset für 1 bis max. 4 User."""
+    clean_users = list(dict.fromkeys(str(u).strip() for u in (usernames or []) if str(u).strip()))
+    if not clean_users:
+        clean_users = [creator]
+    if len(clean_users) > 4:
+        raise ValueError("Maximal 4 User pro Recap erlaubt.")
+
+    with user_auth_context_from_db(conn, creator):
+        try:
+            dv_row = conn.execute("PRAGMA data_version").fetchone()
+            data_ver = dv_row[0] if dv_row else 0
+        except Exception:
+            data_ver = 0
+        cache_key = (
+            id(conn),
+            conn.total_changes,
+            data_ver,
+            creator,
+            tuple(clean_users),
+            start_date or "",
+            end_date or "",
+            frozenset(get_followed_users()),
+            frozenset(get_trusted_users()),
+        )
+        now_ts = time()
+        with _RECAP_DATASET_CACHE_LOCK:
+            cached = _RECAP_DATASET_CACHE.get(cache_key)
+            if cached and (now_ts - cached[0]) < 60.0:
+                return cached[1]
+
+        prev_factory = conn.row_factory
+        conn.row_factory = sqlite3.Row
+        try:
+            cur = conn.cursor()
+            params, where_sql = params_and_date_query(clean_users, start_date, end_date, "j")
+
+            cur.execute(f"""
+                SELECT
+                    j.statusId, j.username, j.tripId, j.business, j.likes, j.category,
+                    j.lineName, j.routeColor, j.distance, j.distanceStraightLine,
+                    j.distanceToPrevJourney, j.departureDelay, j.arrivalDelay,
+                    j.durationReal, j.points, j.departurePlanned, j.departureFinal,
+                    j.arrivalPlanned, j.arrivalFinal, j.realtimeAvailability,
+                    j.originId, j.destinationId, j.interStopsNumber,
+                    j.operatorName, j.clientName, j.locomotiveClass, j.vehicleNumber,
+                    j.travelClass, j.ticket,
+                    o.stopName AS originName, o.latitude AS olat, o.longitude AS olon, o.timezone AS otz,
+                    o.countryName AS oCountry, o.countryCode AS oCode, o.city AS oCity, o.admin1State AS oState,
+                    d.stopName AS destName, d.latitude AS dlat, d.longitude AS dlon,
+                    d.countryName AS dCountry, d.countryCode AS dCode, d.city AS dCity, d.admin1State AS dState
+                FROM journeys j
+                LEFT JOIN stops o ON j.originId = o.id
+                LEFT JOIN stops d ON j.destinationId = d.id
+                {where_sql}
+            """, params)
+            all_rows = cur.fetchall()
+
+            # Haltestellen (Direkt + inkl. Via) über bestehende sichtbarkeitsgefilterte CTE
+            stop_params, stop_where = params_and_date_query(clean_users, start_date, end_date, "")
+            cte_sql = _build_stop_visits_cte(stop_where, include_inter=True, include_username=True)
+            cur.execute(f"""
+                {cte_sql}
+                SELECT v.username, v.is_via, s.id, s.stopName, s.latitude, s.longitude,
+                       s.countryName, s.countryCode, s.city, s.admin1State, COUNT(*) AS cnt
+                FROM all_visits v
+                JOIN stops s ON v.stopId = s.id
+                GROUP BY s.id, v.username, v.is_via
+            """, stop_params)
+            stop_visit_rows = cur.fetchall()
+
+            # Gemeinsame Fahrten (Filter zwingend VOR GROUP BY!)
+            shared_rows = []
+            shared_trip_ids: set[int] = set()
+            longest_shared_trip: dict = {}
+            if len(clean_users) >= 2:
+                cur.execute(f"""
+                    SELECT j.tripId,
+                           MAX(j.lineName) AS lineName,
+                           MAX(j.routeColor) AS routeColor,
+                           MAX(j.category) AS category,
+                           MIN(j.distance) / 1000.0 AS shared_km,
+                           MIN(j.durationReal) AS shared_dur,
+                           MIN(date(COALESCE(j.departureFinal, j.departurePlanned))) AS dt,
+                           GROUP_CONCAT(DISTINCT j.username) AS participants
+                    FROM journeys j
+                    {where_sql} AND j.tripId IS NOT NULL
+                    GROUP BY j.tripId
+                    HAVING COUNT(DISTINCT j.username) >= 2
+                    ORDER BY shared_km DESC
+                """, params)
+                shared_rows = cur.fetchall()
+                shared_trip_ids = {r["tripId"] for r in shared_rows}
+                if shared_rows:
+                    top_sh = shared_rows[0]
+                    cur.execute(f"""
+                        SELECT j.lineName, j.distance / 1000.0 AS km, j.durationReal,
+                               date(COALESCE(j.departureFinal, j.departurePlanned)) AS dt,
+                               o.stopName AS origin_name, d.stopName AS dest_name
+                        FROM journeys j
+                        LEFT JOIN stops o ON j.originId = o.id
+                        LEFT JOIN stops d ON j.destinationId = d.id
+                        {where_sql} AND j.tripId = ?
+                        ORDER BY j.distance ASC
+                        LIMIT 1
+                    """, params + [top_sh["tripId"]])
+                    seg = cur.fetchone()
+                    longest_shared_trip = {
+                        "line": _recap_clean_text(seg["lineName"] if seg else top_sh["lineName"]),
+                        "origin": _recap_clean_text(seg["origin_name"]) if seg else "-",
+                        "dest": _recap_clean_text(seg["dest_name"]) if seg else "-",
+                        "km": round(float(top_sh["shared_km"] or 0.0), 1),
+                        "duration_min": int(top_sh["shared_dur"] or 0),
+                        "date": _recap_de_date(top_sh["dt"] or ""),
+                        "users": [u.strip() for u in (top_sh["participants"] or "").split(",") if u.strip()],
+                    }
+
+            # Polylines (streng sichtbarkeitsgefiltert über journeys j)
+            cur.execute(f"""
+                SELECT j.username, j.tripId, j.category, j.routeColor, p.geometry,
+                       o.latitude AS olat, o.longitude AS olon,
+                       d.latitude AS dlat, d.longitude AS dlon
+                FROM journeys j
+                LEFT JOIN polylines p ON j.statusId = p.statusId
+                LEFT JOIN stops o ON j.originId = o.id
+                LEFT JOIN stops d ON j.destinationId = d.id
+                {where_sql} AND j.distance > 0
+            """, params)
+            poly_rows = cur.fetchall()
+        finally:
+            conn.row_factory = prev_factory
+
+        # Stop-Aggregationen (gesamt & pro User, direkt & inkl. Via)
+        rows_by_user: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        min_trip_d, max_trip_d = "", ""
+        for r in all_rows:
+            rows_by_user[r["username"]].append(r)
+            d_str = str(r["departureFinal"] or r["departurePlanned"] or "")[:10]
+            if d_str:
+                if not min_trip_d or d_str < min_trip_d:
+                    min_trip_d = d_str
+                if not max_trip_d or d_str > max_trip_d:
+                    max_trip_d = d_str
+
+        effective_months = _recap_calc_effective_months(start_date, end_date, min_trip_d, max_trip_d)
+        resolved_chart_type = "weekday" if effective_months < 10 else "monthly"
+
+        eff_min_d = start_date[:10] if start_date else min_trip_d
+        eff_max_d = end_date[:10] if end_date else max_trip_d
+        date_range_str = f"{_recap_de_date(eff_min_d)} – {_recap_de_date(eff_max_d)}" if (eff_min_d and eff_max_d) else "Gesamter Zeitraum"
+        if len(clean_users) >= 2:
+            if start_date and end_date and start_date[:4] == end_date[:4] and start_date.endswith("-01-01") and end_date.endswith("-12-31"):
+                period_label = f"TEAM RECAP {start_date[:4]}"
+            elif start_date or end_date:
+                period_label = "TEAM RECAP"
+            else:
+                period_label = "ALL-TIME TEAM RECAP"
+        else:
+            if start_date and end_date and start_date[:4] == end_date[:4] and start_date.endswith("-01-01") and end_date.endswith("-12-31"):
+                period_label = f"RECAP {start_date[:4]}"
+            elif start_date or end_date:
+                period_label = "RECAP"
+            else:
+                period_label = "ALL-TIME RECAP"
+
+        # Stop-Strukturen aufbauen
+        stop_meta: dict[int, dict] = {}
+        stop_direct_by_user: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        stop_via_by_user: dict[str, set[int]] = defaultdict(set)
+        stop_direct_total: dict[int, int] = defaultdict(int)
+        stop_via_total: dict[int, int] = defaultdict(int)
+        countries_by_user: dict[str, set[str]] = defaultdict(set)
+        cities_by_user: dict[str, set[str]] = defaultdict(set)
+        all_countries_set: set[str] = set()
+        all_cities_set: set[str] = set()
+
+        for sv in stop_visit_rows:
+            sid = int(sv["id"])
+            uname = sv["username"]
+            cnt = int(sv["cnt"] or 0)
+            is_via = int(sv["is_via"] or 0)
+            if sid not in stop_meta:
+                try:
+                    lat_f = float(sv["latitude"]) if sv["latitude"] not in (None, "") else None
+                    lon_f = float(sv["longitude"]) if sv["longitude"] not in (None, "") else None
+                except (TypeError, ValueError):
+                    lat_f, lon_f = None, None
+                stop_meta[sid] = {
+                    "id": sid,
+                    "name": _recap_clean_text(sv["stopName"]),
+                    "lat": lat_f,
+                    "lon": lon_f,
+                    "country": _recap_clean_text(sv["countryName"]),
+                    "code": _recap_clean_text(sv["countryCode"]) or "??",
+                    "city": _recap_clean_text(sv["city"]),
+                    "state": _recap_clean_text(sv["admin1State"]),
+                }
+            stop_via_by_user[uname].add(sid)
+            stop_via_total[sid] += cnt
+            if is_via == 0:
+                stop_direct_by_user[uname][sid] += cnt
+                stop_direct_total[sid] += cnt
+                cc = stop_meta[sid]["country"] or stop_meta[sid]["code"]
+                if cc and cc != "??":
+                    countries_by_user[uname].add(cc)
+                    all_countries_set.add(cc)
+                if stop_meta[sid]["city"]:
+                    cities_by_user[uname].add(stop_meta[sid]["city"])
+                    all_cities_set.add(stop_meta[sid]["city"])
+
+        def _stop_list_for(user_map: dict[int, int]) -> list[tuple[int, str, float | None, float | None, str, str, int]]:
+            out = []
+            for sid, cnt in sorted(user_map.items(), key=lambda kv: kv[1], reverse=True):
+                m = stop_meta[sid]
+                out.append((sid, m["name"], m["lat"], m["lon"], m["country"], m["code"], cnt))
+            return out
+
+        palette_dark = ["#38BDF8", "#F97316", "#10B981", "#A855F7"]
+        palette_light = ["#004488", "#E63900", "#0D9488", "#7C3AED"]
+        users_out = []
+        for idx, uname in enumerate(clean_users):
+            u_rows = rows_by_user.get(uname, [])
+            u_stops_dir = _stop_list_for(stop_direct_by_user.get(uname, {}))
+            u_stats = _recap_agg_user_stats(
+                u_rows,
+                u_stops_dir,
+                len(stop_via_by_user.get(uname, set())),
+                countries_by_user.get(uname, set()),
+                cities_by_user.get(uname, set()),
+            )
+            users_out.append({
+                "username": uname,
+                "color_dark": palette_dark[idx % 4],
+                "color_light": palette_light[idx % 4],
+                "stats": u_stats,
+            })
+
+        comb_stops_dir = _stop_list_for(stop_direct_total)
+        combined_stats = _recap_agg_user_stats(
+            all_rows,
+            comb_stops_dir,
+            len(stop_via_total),
+            all_countries_set,
+            all_cities_set,
+        )
+
+        # Gemeinsame Haltestellen & Linien
+        common_stops_list = []
+        hub_points_out = []
+        for sid, m in stop_meta.items():
+            u_counts = {uname: stop_direct_by_user[uname][sid] for uname in clean_users if stop_direct_by_user[uname].get(sid, 0) > 0}
+            tot_v = sum(u_counts.values())
+            if tot_v <= 0:
+                continue
+            if len(u_counts) >= 2:
+                common_stops_list.append({"name": m["name"], "user_counts": u_counts, "total": tot_v})
+            if m["lat"] is not None and m["lon"] is not None:
+                hub_points_out.append({
+                    "lat": m["lat"],
+                    "lon": m["lon"],
+                    "visits": tot_v,
+                    "name": m["name"],
+                    "users": list(u_counts.keys()),
+                })
+        common_stops_list.sort(key=lambda x: x["total"], reverse=True)
+        hub_points_out.sort(key=lambda x: (len(x["users"]) >= 2, x["visits"]), reverse=True)
+
+        lines_users_map: dict[str, set[str]] = defaultdict(set)
+        for r in all_rows:
+            if r["lineName"]:
+                lines_users_map[_recap_clean_text(r["lineName"])].add(r["username"])
+        common_lines_count = sum(1 for us in lines_users_map.values() if len(us) >= 2)
+
+        shared_line_agg: dict[str, dict] = defaultdict(lambda: {"km": 0.0, "duration_min": 0, "trips": 0, "color": None})
+        shared_dist_km = 0.0
+        shared_dur_min = 0
+        for r in shared_rows:
+            skm = float(r["shared_km"] or 0.0)
+            sdur = int(r["shared_dur"] or 0)
+            shared_dist_km += skm
+            shared_dur_min += sdur
+            ln = _recap_clean_text(r["lineName"]) or "Unbekannt"
+            shared_line_agg[ln]["km"] += skm
+            shared_line_agg[ln]["duration_min"] += sdur
+            shared_line_agg[ln]["trips"] += 1
+            if not shared_line_agg[ln]["color"] and r["routeColor"]:
+                shared_line_agg[ln]["color"] = str(r["routeColor"]).strip()
+
+        top_shared_lines = sorted(
+            [{"name": k, **v} for k, v in shared_line_agg.items()],
+            key=lambda x: (x["km"], x["trips"]),
+            reverse=True,
+        )
+        comb_dist = float(combined_stats.get("total_distance_km") or 0.0)
+        team_overlap_pct = (100.0 * (shared_dist_km * 2.0) / comb_dist) if comb_dist > 0 else 0.0
+        team_overlap_pct = min(100.0, team_overlap_pct)
+
+        multi_out = {
+            "shared_trips_count": len(shared_rows),
+            "shared_distance_km": round(shared_dist_km, 1),
+            "shared_duration_min": shared_dur_min,
+            "common_stops_count": len(common_stops_list),
+            "common_lines_count": common_lines_count,
+            "combined_unique_stops": len(stop_direct_total),
+            "team_overlap_pct": round(team_overlap_pct, 1),
+            "top_common_stops": common_stops_list[:10],
+            "top_shared_lines": top_shared_lines[:10],
+            "longest_shared_trip": longest_shared_trip,
+        }
+
+        # Globale Top-Listen & Highlights aufbauen
+        agg_lists: dict[str, dict[str, dict]] = {
+            k: defaultdict(lambda: {"km": 0.0, "duration_min": 0, "trips": 0, "color": None, "code": "", "sub": ""})
+            for k in (
+                "top_lines", "top_operators", "top_locos", "top_vehicles",
+                "top_countries", "top_cities", "top_states", "top_connections",
+                "top_business", "top_tickets", "top_clients",
+            )
+        }
+        day_agg: dict[str, dict] = defaultdict(lambda: {"km": 0.0, "duration_min": 0, "trips": 0})
+        longest_km_row = None
+        longest_dur_row = None
+        fastest_row = None
+        fastest_spd = -1.0
+        max_delay_row = None
+        max_delay_val = -999999.0
+
+        # Chart-Akkumulatoren pro User
+        weekday_labels = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+        tod_labels = ["Nacht", "Morgen", "Mittag", "Nachm.", "Abend", "Spät"]
+        month_short = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"]
+
+        ym_keys_set: set[str] = set()
+        for r in all_rows:
+            dep_iso = r["departureFinal"] or r["departurePlanned"] or ""
+            if len(str(dep_iso)) >= 7:
+                ym_keys_set.add(str(dep_iso)[:7])
+        if start_date and end_date and start_date[:4] == end_date[:4]:
+            yr = start_date[:4]
+            target_yms = [f"{yr}-{m:02d}" for m in range(1, 13)]
+            monthly_labels = list(month_short)
+        else:
+            target_yms = sorted(ym_keys_set)[-12:]
+            if not target_yms:
+                target_yms = [f"{datetime.now().year}-{m:02d}" for m in range(1, 13)]
+                monthly_labels = list(month_short)
+            else:
+                monthly_labels = [month_short[int(ym.split("-")[1]) - 1] for ym in target_yms]
+
+        cat_order = [c["name"] for c in (combined_stats.get("categories") or [])[:7]]
+        if not cat_order:
+            cat_order = ["Fernverkehr", "Regionalzug", "S-Bahn"]
+
+        def _empty_chart_acc(n_bins: int) -> dict:
+            return {
+                "distance_km": [0.0] * n_bins,
+                "duration_h": [0.0] * n_bins,
+                "trips": [0.0] * n_bins,
+                "delay_sum": [0.0] * n_bins,
+                "delay_cnt": [0] * n_bins,
+                "points": [0.0] * n_bins,
+            }
+
+        chart_acc = {
+            "weekday": {u: _empty_chart_acc(7) for u in clean_users},
+            "monthly": {u: _empty_chart_acc(len(target_yms)) for u in clean_users},
+            "time_of_day": {u: _empty_chart_acc(6) for u in clean_users},
+            "category_bars": {u: _empty_chart_acc(len(cat_order)) for u in clean_users},
+        }
+        ym_to_idx = {ym: i for i, ym in enumerate(target_yms)}
+        cat_to_idx = {c: i for i, c in enumerate(cat_order)}
+
+        for r in all_rows:
+            uname = r["username"]
+            km = float(r["distance"] or 0.0) / 1000.0
+            dur = int(r["durationReal"] or 0)
+            pts = int(r["points"] or 0)
+            cat = _recap_clean_text(r["category"]) or "Sonstige"
+            ln = _recap_clean_text(r["lineName"]) or "Unbekannt"
+            col = r["routeColor"] or CATEGORY_COLORS_RECAP_DEFAULT.get(cat, "#0055A4")
+            dep_iso = r["departureFinal"] or r["departurePlanned"] or ""
+            dt_day = str(dep_iso)[:10]
+
+            # Lists
+            e = agg_lists["top_lines"][ln]
+            e["km"] += km; e["duration_min"] += dur; e["trips"] += 1
+            if not e["color"] and col:
+                e["color"] = str(col)
+
+            op = _recap_clean_text(r["operatorName"])
+            if op and op != "Unknown Operator":
+                eo = agg_lists["top_operators"][op]
+                eo["km"] += km; eo["duration_min"] += dur; eo["trips"] += 1
+
+            lc = _recap_clean_text(r["locomotiveClass"])
+            if lc and lc != "N/A":
+                el = agg_lists["top_locos"][lc]
+                el["km"] += km; el["duration_min"] += dur; el["trips"] += 1
+
+            vn = _recap_clean_text(r["vehicleNumber"])
+            if vn and vn != "N/A":
+                ev = agg_lists["top_vehicles"][vn]
+                ev["km"] += km; ev["duration_min"] += dur; ev["trips"] += 1
+
+            oname = _recap_clean_text(r["originName"])
+            dname = _recap_clean_text(r["destName"])
+            if oname and dname:
+                conn_k = f"{oname} -> {dname}"
+                ec = agg_lists["top_connections"][conn_k]
+                ec["km"] += km; ec["duration_min"] += dur; ec["trips"] += 1
+
+            # Geo attribution (km / duration split by visited country/city/state per trip)
+            seen_c, seen_ci, seen_st = set(), set(), set()
+            for cn, cc, ci, st_n in ((r["oCountry"], r["oCode"], r["oCity"], r["oState"]), (r["dCountry"], r["dCode"], r["dCity"], r["dState"])):
+                c_clean = _recap_clean_text(cn)
+                cc_clean = _recap_clean_text(cc)
+                if c_clean and c_clean not in seen_c:
+                    seen_c.add(c_clean)
+                    ec = agg_lists["top_countries"][c_clean]
+                    ec["km"] += km; ec["duration_min"] += dur; ec["trips"] += 1
+                    if cc_clean:
+                        ec["code"] = cc_clean
+                ci_clean = _recap_clean_text(ci)
+                if ci_clean and ci_clean not in seen_ci:
+                    seen_ci.add(ci_clean)
+                    eci = agg_lists["top_cities"][ci_clean]
+                    eci["km"] += km; eci["duration_min"] += dur; eci["trips"] += 1
+                st_clean = _recap_clean_text(st_n)
+                if st_clean and st_clean not in seen_st:
+                    seen_st.add(st_clean)
+                    est = agg_lists["top_states"][st_clean]
+                    est["km"] += km; est["duration_min"] += dur; est["trips"] += 1
+
+            b_lbl = _recap_business_label(r["business"])
+            eb = agg_lists["top_business"][b_lbl]
+            eb["km"] += km; eb["duration_min"] += dur; eb["trips"] += 1
+
+            tc = _recap_clean_text(r["travelClass"])
+            tk = _recap_clean_text(r["ticket"]) or (tc if (not tc or "klasse" in tc.lower() or "class" in tc.lower()) else f"Klasse {tc}")
+            if tk:
+                etk = agg_lists["top_tickets"][tk]
+                etk["km"] += km; etk["duration_min"] += dur; etk["trips"] += 1
+
+            cl = _recap_clean_text(r["clientName"])
+            if cl:
+                ecl = agg_lists["top_clients"][cl]
+                ecl["km"] += km; ecl["duration_min"] += dur; ecl["trips"] += 1
+
+            if dt_day:
+                day_agg[dt_day]["km"] += km
+                day_agg[dt_day]["duration_min"] += dur
+                day_agg[dt_day]["trips"] += 1
+
+            # Highlights
+            if longest_km_row is None or km > float(longest_km_row["distance"] or 0) / 1000.0:
+                longest_km_row = r
+            if longest_dur_row is None or dur > int(longest_dur_row["durationReal"] or 0):
+                longest_dur_row = r
+            if dur > 0 and km > 0:
+                spd = km / (dur / 60.0)
+                if spd <= _RECAP_SPEED_LIMITS.get(cat, 350.0) and spd > fastest_spd:
+                    fastest_spd = spd
+                    fastest_row = r
+            if int(r["realtimeAvailability"] or 0) == 1 and r["arrivalDelay"] is not None:
+                ad = float(r["arrivalDelay"])
+                if ad > max_delay_val:
+                    max_delay_val = ad
+                    max_delay_row = r
+
+            # Charts
+            loc_dt = _recap_parse_local_dt(dep_iso, r["otz"])
+            rt_ok = int(r["realtimeAvailability"] or 0) == 1 and r["arrivalDelay"] is not None
+            ad_val = float(r["arrivalDelay"] or 0.0)
+
+            def _add_bin(ctype: str, b_idx: int) -> None:
+                acc = chart_acc[ctype][uname]
+                acc["distance_km"][b_idx] += km
+                acc["duration_h"][b_idx] += dur / 60.0
+                acc["trips"][b_idx] += 1.0
+                acc["points"][b_idx] += float(pts)
+                if rt_ok:
+                    acc["delay_sum"][b_idx] += ad_val
+                    acc["delay_cnt"][b_idx] += 1
+
+            if loc_dt:
+                _add_bin("weekday", loc_dt.weekday())
+                ym_k = loc_dt.strftime("%Y-%m")
+                if ym_k in ym_to_idx:
+                    _add_bin("monthly", ym_to_idx[ym_k])
+                hr = loc_dt.hour
+                tod_idx = 0 if hr < 5 else (1 if hr < 10 else (2 if hr < 14 else (3 if hr < 18 else (4 if hr < 22 else 5))))
+                _add_bin("time_of_day", tod_idx)
+            elif len(str(dep_iso)) >= 7:
+                ym_k = str(dep_iso)[:7]
+                if ym_k in ym_to_idx:
+                    _add_bin("monthly", ym_to_idx[ym_k])
+
+            if cat in cat_to_idx:
+                _add_bin("category_bars", cat_to_idx[cat])
+
+        def _finalize_chart(ctype: str, labels: list[str]) -> dict:
+            series = []
+            for uname in clean_users:
+                acc = chart_acc[ctype][uname]
+                avg_del = [
+                    round(acc["delay_sum"][i] / acc["delay_cnt"][i], 1) if acc["delay_cnt"][i] > 0 else 0.0
+                    for i in range(len(labels))
+                ]
+                series.append({
+                    "username": uname,
+                    "distance_km": [round(v, 1) for v in acc["distance_km"]],
+                    "duration_h": [round(v, 2) for v in acc["duration_h"]],
+                    "trips": [int(round(v)) for v in acc["trips"]],
+                    "avg_delay": avg_del,
+                    "points": [int(round(v)) for v in acc["points"]],
+                })
+            return {"labels": labels, "series": series}
+
+        charts_out = {
+            "weekday": _finalize_chart("weekday", weekday_labels),
+            "monthly": _finalize_chart("monthly", monthly_labels),
+            "time_of_day": _finalize_chart("time_of_day", tod_labels),
+            "category_bars": _finalize_chart("category_bars", cat_order),
+        }
+
+        lists_out = {}
+        for k, mp in agg_lists.items():
+            items = [{"name": nm, **vals} for nm, vals in mp.items()]
+            items.sort(key=lambda x: (x["km"], x["trips"]), reverse=True)
+            lists_out[k] = items[:12]
+
+        lists_out["top_stops"] = [
+            {"name": stop_meta[sid]["name"], "trips": cnt, "km": 0.0, "duration_min": 0}
+            for sid, cnt in sorted(stop_direct_total.items(), key=lambda kv: kv[1], reverse=True)[:12]
+        ]
+        lists_out["top_stops_via"] = [
+            {"name": stop_meta[sid]["name"], "trips": cnt, "km": 0.0, "duration_min": 0}
+            for sid, cnt in sorted(stop_via_total.items(), key=lambda kv: kv[1], reverse=True)[:12]
+        ]
+
+        def _row_to_trip_dict(r: sqlite3.Row | None) -> dict:
+            if r is None:
+                return {}
+            km_v = float(r["distance"] or 0.0) / 1000.0
+            dur_v = int(r["durationReal"] or 0)
+            dep_d = str(r["departureFinal"] or r["departurePlanned"] or "")[:10]
+            return {
+                "line": _recap_clean_text(r["lineName"]) or "-",
+                "origin": _recap_clean_text(r["originName"]) or "-",
+                "dest": _recap_clean_text(r["destName"]) or "-",
+                "km": round(km_v, 1),
+                "duration_min": dur_v,
+                "speed_kmh": round(km_v / (dur_v / 60.0), 1) if dur_v > 0 else 0.0,
+                "delay_min": float(r["arrivalDelay"] or 0.0),
+                "date": _recap_de_date(dep_d),
+            }
+
+        busiest_map = {}
+        for b_basis, b_key in (("distance_km", "km"), ("duration", "duration_min"), ("trips", "trips")):
+            if day_agg:
+                best_d, best_v = max(day_agg.items(), key=lambda kv: kv[1][b_key])
+                busiest_map[b_basis] = {
+                    "date": _recap_de_date(best_d),
+                    "km": round(best_v["km"], 1),
+                    "duration_min": best_v["duration_min"],
+                    "trips": best_v["trips"],
+                }
+            else:
+                busiest_map[b_basis] = {}
+
+        geo_pts = [m for m in stop_meta.values() if m["lat"] is not None and m["lon"] is not None and m["id"] in stop_direct_total]
+        geo_extrema = {}
+        if geo_pts:
+            north = max(geo_pts, key=lambda m: m["lat"])
+            south = min(geo_pts, key=lambda m: m["lat"])
+            west = min(geo_pts, key=lambda m: m["lon"])
+            east = max(geo_pts, key=lambda m: m["lon"])
+            geo_extrema = {
+                "north": {"name": north["name"], "lat": north["lat"]},
+                "south": {"name": south["name"], "lat": south["lat"]},
+                "ns_span_km": round(_recap_haversine_km(north["lat"], north["lon"], south["lat"], south["lon"]), 1),
+                "ew_span_km": round(_recap_haversine_km(west["lat"], west["lon"], east["lat"], east["lon"]), 1),
+            }
+
+        highlights_out = {
+            "longest_trip_km": _row_to_trip_dict(longest_km_row),
+            "longest_trip_duration": _row_to_trip_dict(longest_dur_row),
+            "fastest_trip": _row_to_trip_dict(fastest_row) if fastest_row is not None else {},
+            "busiest_day": busiest_map,
+            "max_delay_trip": _row_to_trip_dict(max_delay_row) if (max_delay_row is not None and max_delay_val > 0) else {},
+            "geo_extrema": geo_extrema,
+        }
+
+        # Polylines mit Downsampling (~100 Punkte pro Linie) und Origin->Dest Fallback
+        user_color_lookup = {u["username"]: u["color_dark"] for u in users_out}
+        polylines_out = []
+        seen_shared_draw: set[int] = set()
+        for pr in poly_rows:
+            uname = pr["username"]
+            tid = pr["tripId"]
+            is_shared = (len(clean_users) >= 2 and tid is not None and tid in shared_trip_ids)
+            if is_shared and tid in seen_shared_draw:
+                continue
+            if is_shared:
+                seen_shared_draw.add(tid)
+
+            cat_col = CATEGORY_COLORS_RECAP_DEFAULT.get(pr["category"], "#38BDF8")
+            line_col = str(pr["routeColor"] or "").strip()
+            if line_col and not line_col.startswith("#"):
+                line_col = "#" + line_col
+            if len(line_col) not in (4, 7):
+                line_col = cat_col
+            user_col = user_color_lookup.get(uname, "#38BDF8")
+
+            geom_str = pr["geometry"]
+            added = False
+            if geom_str:
+                try:
+                    g = json.loads(geom_str)
+                    gtype = g.get("type")
+                    coords = g.get("coordinates") or []
+                    lines = [coords] if gtype == "LineString" else (coords if gtype == "MultiLineString" else [])
+                    for line in lines:
+                        if len(line) >= 2:
+                            step = max(1, len(line) // 100)
+                            pts = [(float(pt[1]), float(pt[0])) for pt in line[::step]]
+                            end_pt = (float(line[-1][1]), float(line[-1][0]))
+                            if pts[-1] != end_pt:
+                                pts.append(end_pt)
+                            polylines_out.append({
+                                "pts": pts,
+                                "username": uname,
+                                "is_shared": is_shared,
+                                "user_color": "#FDE047" if is_shared else user_col,
+                                "cat_color": cat_col,
+                                "line_color": line_col,
+                            })
+                            added = True
+                except Exception:
+                    pass
+            if not added and pr["olat"] not in (None, "") and pr["olon"] not in (None, "") and pr["dlat"] not in (None, "") and pr["dlon"] not in (None, ""):
+                try:
+                    polylines_out.append({
+                        "pts": [(float(pr["olat"]), float(pr["olon"])), (float(pr["dlat"]), float(pr["dlon"]))],
+                        "username": uname,
+                        "is_shared": is_shared,
+                        "user_color": "#FDE047" if is_shared else user_col,
+                        "cat_color": cat_col,
+                        "line_color": line_col,
+                    })
+                except (TypeError, ValueError):
+                    pass
+
+        dataset = {
+            "users": users_out,
+            "combined": combined_stats,
+            "multi": multi_out,
+            "lists": lists_out,
+            "highlights": highlights_out,
+            "charts": charts_out,
+            "polylines": polylines_out,
+            "hub_points": hub_points_out[:25],
+            "period_label": period_label,
+            "date_range_str": date_range_str,
+            "effective_months": effective_months,
+            "resolved_chart_type": resolved_chart_type,
+        }
+
+        with _RECAP_DATASET_CACHE_LOCK:
+            if len(_RECAP_DATASET_CACHE) >= 32:
+                oldest_k = min(_RECAP_DATASET_CACHE.keys(), key=lambda k: _RECAP_DATASET_CACHE[k][0])
+                _RECAP_DATASET_CACHE.pop(oldest_k, None)
+            _RECAP_DATASET_CACHE[cache_key] = (now_ts, dataset)
+
+        return dataset
+
+
+CATEGORY_COLORS_RECAP_DEFAULT = {
+    "Fernverkehr": "#E6194B",
+    "Regionalzug": "#0055A4",
+    "S-Bahn": "#10B981",
+    "U-Bahn": "#3B82F6",
+    "Tram": "#F59E0B",
+    "Bus": "#8B5CF6",
+    "Fähre": "#06B6D4",
+    "Taxi": "#94A3B8",
+    "Igitt ein Flugzeug": "#64748B",
+}
+
+
+def render_recap_image(
+    conn: sqlite3.Connection,
+    creator: str,
+    usernames: list[str] | tuple[str, ...],
+    start_date: str = "",
+    end_date: str = "",
+    config: dict | None = None,
+    save_to_disk: bool = False,
+) -> dict:
+    """Rendert ein Recap-PNG anhand aktueller DB-Daten + Slot-Konfiguration und liefert Bild, Hotspots & Dateipfad."""
+    import recap_renderer
+
+    clean_users = list(dict.fromkeys(str(u).strip() for u in (usernames or []) if str(u).strip()))
+    if not clean_users:
+        clean_users = [creator]
+    if len(clean_users) > 4:
+        raise ValueError("Maximal 4 User pro Recap erlaubt.")
+
+    cfg = config if isinstance(config, dict) else {}
+    is_multi = len(clean_users) >= 2
+    default_design = "bento_team_light" if is_multi else "bento_light"
+    design_id = str(cfg.get("design_id") or default_design)
+    if design_id not in RECAP_DESIGNS:
+        design_id = default_design
+    if design_id == "versus_battle" and len(clean_users) != 2:
+        raise ValueError("Das Design 'versus_battle' ist nur für genau 2 User verfügbar.")
+
+    # Falls Mode nicht zur User-Anzahl passt, auf Partner wechseln
+    d_meta = RECAP_DESIGNS[design_id]
+    if (is_multi and d_meta["mode"] == "single") or (not is_multi and d_meta["mode"] == "multi"):
+        partner = d_meta["partner"]
+        if partner == "versus_battle" and len(clean_users) != 2:
+            partner = "bento_team_light"
+        design_id = partner
+
+    slot_configs = cfg.get("slots") if isinstance(cfg.get("slots"), dict) else DEFAULT_DESIGN_SLOTS.get(design_id, {})
+    privacy_cfg = {
+        "hide_home_stops": bool(cfg.get("hide_home_stops", False)),
+        "hide_username": bool(cfg.get("hide_username", False)),
+        "custom_display_name": str(cfg.get("custom_display_name") or ""),
+        "custom_subtitle": str(cfg.get("custom_subtitle") or ""),
+    }
+
+    dataset = build_recap_dataset(conn, creator, clean_users, start_date=start_date, end_date=end_date, config=cfg)
+    img, hotspots = recap_renderer.render_recap_image(dataset, design_id, slot_configs, privacy_cfg)
+
+    result = {
+        "image": img,
+        "design_id": design_id,
+        "hotspots": hotspots,
+        "effective_months": dataset["effective_months"],
+        "resolved_chart_type": dataset["resolved_chart_type"],
+        "period_label": dataset["period_label"],
+        "date_range_str": dataset["date_range_str"],
+        "users": clean_users,
+        "total_trips": dataset["combined"]["total_trips"],
+    }
+
+    if save_to_disk:
+        export_dir = get_export_dir("recaps", creator_username=creator)
+        slug_users = "_".join(re.sub(r"[^A-Za-z0-9_-]+", "_", u) for u in clean_users[:3])
+        if len(clean_users) > 3:
+            slug_users += f"_plus{len(clean_users) - 3}"
+        ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"recap_{slug_users}_{design_id}_{ts_str}.png"
+        filepath = export_dir / filename
+        img.save(filepath, format="PNG", optimize=True)
+        result["filename"] = filename
+        result["filepath"] = str(filepath)
+
+    return result
+
+
 if __name__ == '__main__':
     start = time()
     conn = init_db()
@@ -9092,7 +10901,7 @@ if __name__ == '__main__':
     print("🚂 STARTE TRÄWELLING ANALYSE (v11)")
     print("="*50)
     
-    fetch_and_analyse(include_stored_users=True, start_date='2026-08-01', end_date='2026-08-31', usernames='zug_pegnitzpfeil_freak')
+    fetch_and_analyse(include_stored_users=True, start_date='2026-08-01', end_date='2026-08-31', usernames='tee_beutel')
 
     print("\n" + "="*50)
     print(f'🏁 FERTIG! Requests übrig: {get_remaining()} | Gesamtdauer: {time() - start:.2f} Sekunden')
