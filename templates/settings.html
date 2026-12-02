@@ -296,6 +296,18 @@
                             {% endfor %}
                         </select>
                     </div>
+                    <label style="font-weight: normal; font-size: 13px; display: flex; align-items: center; gap: 8px; margin-top: 10px; cursor: pointer;">
+                        <input type="checkbox" id="editGeoIncludeInter">
+                        Zwischenhaltestellen (Via) in diese Geografie-Auswertung einschließen
+                    </label>
+                </div>
+
+                <!-- Dynamic Fields: Extended Stats -->
+                <div id="fields-extended-stats" style="display: none; background: #eef5fa; padding: 14px; border-radius: 8px; border: 1px solid #b8d4ec; margin-bottom: 14px;">
+                    <label style="font-weight: normal; font-size: 13px; display: flex; align-items: center; gap: 8px; margin: 0; cursor: pointer;">
+                        <input type="checkbox" id="editExtendedIncludeInter">
+                        Zwischenhaltestellen (Via) in Aktionsradius &amp; Extrema einschließen
+                    </label>
                 </div>
 
                 <!-- Dynamic Fields: Metrics Customization (Add / Remove / Reorder) -->
@@ -515,9 +527,15 @@
             } else if (t === 'geo') {
                 const lbl = geoColumns[sheet.geo_column] || sheet.geo_column;
                 baseDesc = `<span class="param-chip">Geografie: ${lbl}</span>`;
+                if (sheet.include_inter) {
+                    baseDesc += ` <span class="param-chip">inkl. Via</span>`;
+                }
             } else {
                 const typeMap = Object.assign({}, USER_SHEET_TYPES, SHARED_SHEET_TYPES);
                 baseDesc = `<span>${typeMap[t] || t}</span>`;
+                if (t === 'extended_stats' && sheet.include_inter) {
+                    baseDesc += ` <span class="param-chip">inkl. Via</span>`;
+                }
             }
 
             if (sheetMetricsSchema[t]) {
@@ -831,6 +849,10 @@
 
             if (sheet.grouping_type) document.getElementById('editTemporalType').value = sheet.grouping_type;
             if (sheet.geo_column) document.getElementById('editGeoCol').value = sheet.geo_column;
+            const geoInterEl = document.getElementById('editGeoIncludeInter');
+            if (geoInterEl) geoInterEl.checked = (currentType === 'geo') ? Boolean(sheet.include_inter) : false;
+            const extInterEl = document.getElementById('editExtendedIncludeInter');
+            if (extInterEl) extInterEl.checked = (currentType === 'extended_stats') ? Boolean(sheet.include_inter) : false;
 
             document.getElementById('labelFreeze').textContent = currentMode === 'user' ? 'Fixierte Zeilen (oben):' : 'Fixierte Spalten (links):';
             document.getElementById('editFreeze').value = currentMode === 'user' ? (sheet.freeze_rows ?? 1) : (sheet.freeze_cols ?? 2);
@@ -963,6 +985,8 @@
             document.getElementById('group-min-users').style.display = (t === 'shared_grouped') ? 'block' : 'none';
             document.getElementById('fields-temporal').style.display = (t === 'temporal') ? 'block' : 'none';
             document.getElementById('fields-geo').style.display = (t === 'geo') ? 'block' : 'none';
+            const extBox = document.getElementById('fields-extended-stats');
+            if (extBox) extBox.style.display = (t === 'extended_stats') ? 'block' : 'none';
             document.getElementById('group-index-col').style.display = (currentMode === 'user') ? 'block' : 'none';
 
             if (!preserveLoadedMetrics) {
@@ -1035,6 +1059,11 @@
                 newSheet.grouping_type = document.getElementById('editTemporalType').value;
             } else if (t === 'geo') {
                 newSheet.geo_column = document.getElementById('editGeoCol').value;
+                const geoInterEl = document.getElementById('editGeoIncludeInter');
+                newSheet.include_inter = Boolean(geoInterEl && geoInterEl.checked);
+            } else if (t === 'extended_stats') {
+                const extInterEl = document.getElementById('editExtendedIncludeInter');
+                newSheet.include_inter = Boolean(extInterEl && extInterEl.checked);
             }
 
             if (sheetMetricsSchema[t] && modalActiveMetrics.length > 0) {

@@ -562,6 +562,12 @@
                                         <span>Lite-Version <small style="color: var(--text-muted); display: block; font-size: 11.5px;">Mobil-optimiert: Ohne Filter, Heatmap &amp; Hub-Werte</small></span>
                                     </label>
                                 </div>
+                                <div id="label_gen_stop_map_include_inter" class="checkbox-sublabel">
+                                    <label class="checkbox-label" style="margin: 0;">
+                                        <input type="checkbox" name="gen_stop_map_include_inter" id="gen_stop_map_include_inter">
+                                        <span>Zwischenhaltestellen (Via) standardmäßig einschließen <small style="color: var(--text-muted); display: block; font-size: 11.5px;">Bezieht durchfahrene Halte aus trip_stopovers direkt ein</small></span>
+                                    </label>
+                                </div>
                             </div>
                         </details>
 
@@ -682,13 +688,22 @@
         document.getElementById('gen_stop_map').addEventListener('change', function() {
             const liteLabel = document.getElementById('label_gen_stop_map_lite');
             const liteCheckbox = document.getElementById('gen_stop_map_lite');
+            const interLabel = document.getElementById('label_gen_stop_map_include_inter');
+            const interCheckbox = document.getElementById('gen_stop_map_include_inter');
             if (this.checked) {
                 liteLabel.style.display = 'block';
                 liteCheckbox.disabled = false;
+                if (interLabel) interLabel.style.display = 'block';
+                if (interCheckbox) interCheckbox.disabled = false;
             } else {
                 liteLabel.style.display = 'none';
                 liteCheckbox.checked = false;
                 liteCheckbox.disabled = true;
+                if (interLabel) interLabel.style.display = 'none';
+                if (interCheckbox) {
+                    interCheckbox.checked = false;
+                    interCheckbox.disabled = true;
+                }
             }
         });
         

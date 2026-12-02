@@ -1,0 +1,739 @@
+<!-- 🔄 SHARED SYNC / QUEUE / POLYLINE CARD RENDERER -->
+<style id="syncCardRendererStyles">
+    .sync-queue-card {
+        background: #fff8e1;
+        border: 1.5px solid #ffe082;
+        border-radius: 10px;
+        padding: 16px 20px;
+        box-shadow: 0 4px 12px rgba(255, 152, 0, 0.12);
+        animation: fadeInSync 0.3s ease;
+        box-sizing: border-box;
+    }
+    .sync-active-card {
+        background: #ffffff;
+        border: 1px solid #d0d7de;
+        border-radius: 10px;
+        padding: 18px 22px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.07);
+        animation: fadeInSync 0.3s ease;
+        box-sizing: border-box;
+    }
+    .sync-finished-card {
+        background: #f8fafc;
+        border: 1px solid #d0d7de;
+        border-radius: 8px;
+        padding: 10px 14px;
+        margin-bottom: 10px;
+        box-sizing: border-box;
+    }
+    .sync-finished-card.status-completed {
+        border-left: 4px solid #2da44e;
+    }
+    .sync-finished-card.status-stopped {
+        border-left: 4px solid #bf8700;
+    }
+    .sync-finished-card.status-error {
+        border-left: 4px solid #cf222e;
+    }
+    .sync-finished-card summary {
+        cursor: pointer;
+        list-style: none;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        font-size: 13px;
+    }
+    .sync-finished-card summary::-webkit-details-marker {
+        display: none;
+    }
+    @keyframes fadeInSync {
+        from { opacity: 0; transform: translateY(-4px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes syncPulseIcon {
+        0%, 100% { transform: scale(1); opacity: 1; }
+        50% { transform: scale(1.15); opacity: 0.75; }
+    }
+    .sync-pulse-anim {
+        display: inline-block;
+        animation: syncPulseIcon 1.6s ease-in-out infinite;
+    }
+    @keyframes progressStripesMove {
+        from { background-position: 40px 0; }
+        to { background-position: 0 0; }
+    }
+    .sync-striped-bar {
+        background-image: linear-gradient(
+            45deg,
+            rgba(255, 255, 255, 0.3) 25%,
+            transparent 25%,
+            transparent 50%,
+            rgba(255, 255, 255, 0.3) 50%,
+            rgba(255, 255, 255, 0.3) 75%,
+            transparent 75%,
+            transparent
+        );
+        background-size: 20px 20px;
+        animation: progressStripesMove 1s linear infinite;
+    }
+    .sync-stepper-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+        margin-bottom: 10px;
+    }
+    @media (max-width: 540px) {
+        .sync-stepper-grid {
+            grid-template-columns: 1fr;
+        }
+    }
+    .sync-step-pill {
+        padding: 6px 6px;
+        border-radius: 6px;
+        font-size: 11.5px;
+        text-align: center;
+        font-weight: 600;
+        transition: all 0.25s ease;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        white-space: normal;
+        word-break: break-word;
+        line-height: 1.25;
+        box-sizing: border-box;
+    }
+    .sync-step-pill.pending {
+        background: #f6f8fa;
+        color: #8c959f;
+        border: 1px solid #e1e4e8;
+    }
+    .sync-step-pill.active {
+        background: #ddf4ff;
+        color: #0969da;
+        border: 1.5px solid #54aeff;
+        box-shadow: 0 0 0 2px rgba(9, 105, 218, 0.2);
+        animation: pulseStepActive 1.8s infinite;
+    }
+    @keyframes pulseStepActive {
+        0%, 100% { box-shadow: 0 0 0 2px rgba(9, 105, 218, 0.2); }
+        50% { box-shadow: 0 0 0 5px rgba(9, 105, 218, 0.4); }
+    }
+    .sync-step-pill.completed {
+        background: #dafbe1;
+        color: #1a7f37;
+        border: 1px solid #4ac26b;
+    }
+    .sync-btn-stop {
+        background: #dc3545;
+        color: #ffffff;
+        border: none;
+        padding: 6px 12px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        transition: background 0.15s ease, transform 0.1s ease;
+        white-space: nowrap;
+    }
+    .sync-btn-stop:hover {
+        background: #bd2130;
+    }
+    .sync-btn-stop:active {
+        transform: scale(0.97);
+    }
+    @keyframes blinkRateLimit {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+    }
+    .sync-blink-rate-limit {
+        animation: blinkRateLimit 1.2s ease-in-out infinite;
+    }
+    .sync-admin-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: #24292f;
+    }
+    .sync-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+    }
+    .sync-badge-type {
+        background: #ddf4ff;
+        color: #0969da;
+        border: 1px solid #b6e3ff;
+    }
+    .sync-badge-source {
+        background: #f6f8fa;
+        color: #57606a;
+        border: 1px solid #d0d7de;
+    }
+    .sync-badge-time {
+        background: #fff;
+        color: #57606a;
+        border: 1px solid #e1e4e8;
+        font-weight: 600;
+    }
+    .sync-latest-log {
+        margin-top: 10px;
+        padding: 6px 10px;
+        background: #f6f8fa;
+        border: 1px solid #e1e4e8;
+        border-radius: 6px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11.5px;
+        color: #24292f;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .sync-created-files-box {
+        margin-top: 10px;
+        padding: 10px 12px;
+        background: #f0f7ff;
+        border: 1px solid #c2dcf5;
+        border-radius: 8px;
+    }
+    .sync-created-files-title {
+        font-size: 12px;
+        font-weight: 700;
+        color: #004488;
+        margin-bottom: 6px;
+    }
+    .sync-file-list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+    }
+    .sync-file-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 6px;
+        background: #ffffff;
+        border: 1px solid #dce6f1;
+        border-radius: 6px;
+        padding: 5px 8px;
+        font-size: 12px;
+    }
+    .sync-file-group-badge {
+        background: #eef5fa;
+        color: #004488;
+        border: 1px solid #b8d4ec;
+        border-radius: 4px;
+        padding: 1px 6px;
+        font-size: 10.5px;
+        font-weight: 700;
+    }
+    .sync-file-actions a {
+        color: #0969da;
+        text-decoration: none;
+        font-weight: 600;
+        font-size: 11.5px;
+        margin-left: 8px;
+    }
+    .sync-file-actions a:hover {
+        text-decoration: underline;
+    }
+</style>
+
+<script>
+(function() {
+    if (window.SyncCardUI) return;
+
+    function escapeHtml(val) {
+        if (val === null || val === undefined) return '';
+        return String(val)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function formatEta(seconds) {
+        if (seconds === null || seconds === undefined || isNaN(Number(seconds))) return null;
+        const sec = Math.round(Number(seconds));
+        if (sec <= 0) return 'Fast fertig (< 1 Sek)...';
+        if (sec < 60) return `ca. ${sec} Sek`;
+        const mins = Math.floor(sec / 60);
+        const remSec = sec % 60;
+        return remSec > 0 ? `ca. ${mins} Min ${remSec} Sek` : `ca. ${mins} Min`;
+    }
+
+    function getFileEmoji(f) {
+        const folder = (f && f.folder) ? String(f.folder) : '';
+        const name = (f && (f.name || f.filename)) ? String(f.name || f.filename) : '';
+        if (folder === 'user' || folder === 'shared') return '📊';
+        if (folder === 'polylines') {
+            return name.includes('stops_map') ? '📍' : '🗺️';
+        }
+        if (folder === 'timelines') return '⏱️';
+        if (folder === 'gang_linien' || folder === 'verspaetungs_plots') return '📈';
+        return '📄';
+    }
+
+    function renderCreatedFilesBox(task, options) {
+        const files = Array.isArray(task.new_files) ? task.new_files : [];
+        if (files.length === 0) return '';
+
+        const creator = task.creator || '';
+        const currentUser = (options && options.currentUser) || '';
+        const allowDebugFiles = Boolean(options && options.allowDebugFiles);
+        const isLive = task.status === 'running' || task.status === 'waiting';
+        const title = isLive
+            ? `📄 Erstellte Dateien (Live, ${files.length})`
+            : `📄 Erstellte Dateien (${files.length})`;
+
+        const rowsHtml = files.map(f => {
+            const fname = f.name || f.filename || 'Unbekannte Datei';
+            const folder = f.folder || '';
+            const group = f.group_name || folder || 'Datei';
+            const emoji = getFileEmoji(f);
+
+            let actionsHtml = '';
+            if (folder && fname) {
+                const encFolder = encodeURIComponent(folder);
+                const encFile = encodeURIComponent(fname);
+                if (currentUser && creator === currentUser) {
+                    actionsHtml = `
+                        <span class="sync-file-actions">
+                            <a href="/files/view/${encFolder}/${encFile}" target="_blank" rel="noopener">👁️ Ansehen</a>
+                            <a href="/files/download/${encFolder}/${encFile}">⬇️ Download</a>
+                        </span>
+                    `;
+                } else if (allowDebugFiles && creator) {
+                    const encOwner = encodeURIComponent(creator);
+                    actionsHtml = `
+                        <span class="sync-file-actions">
+                            <a href="/debug/files/${encOwner}/view/${encFolder}/${encFile}" target="_blank" rel="noopener">👁️ Ansehen</a>
+                            <a href="/debug/files/${encOwner}/download/${encFolder}/${encFile}">⬇️ Download</a>
+                        </span>
+                    `;
+                }
+            }
+
+            return `
+                <div class="sync-file-row">
+                    <div style="display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;">
+                        <span>${emoji}</span>
+                        <span class="sync-file-group-badge">${escapeHtml(group)}</span>
+                        <span style="font-weight: 600; color: #1f2328; word-break: break-all;">${escapeHtml(fname)}</span>
+                    </div>
+                    ${actionsHtml}
+                </div>
+            `;
+        }).join('');
+
+        return `
+            <div class="sync-created-files-box">
+                <div class="sync-created-files-title">${title}</div>
+                <div class="sync-file-list">${rowsHtml}</div>
+            </div>
+        `;
+    }
+
+    function renderAdminMetaHeader(task) {
+        const creator = escapeHtml(task.creator || 'Unbekannt');
+        const ttype = escapeHtml(task.type || 'Auswertung');
+        const tsource = escapeHtml(task.source || 'dashboard');
+        const createdAt = escapeHtml(task.created_at || '');
+        const targets = Array.isArray(task.target_users) && task.target_users.length > 0
+            ? task.target_users.map(u => '@' + escapeHtml(u)).join(', ')
+            : '–';
+        return `
+            <div class="sync-admin-meta">
+                <span style="font-weight: 700;">👤 @${creator}</span>
+                <span class="sync-badge sync-badge-type">${ttype}</span>
+                <span class="sync-badge sync-badge-source">${tsource}</span>
+                ${createdAt ? `<span class="sync-badge sync-badge-time">🕒 ${createdAt}</span>` : ''}
+                <span style="color: #57606a; font-size: 11.5px;">Ziel: <strong>${targets}</strong></span>
+            </div>
+        `;
+    }
+
+    function renderRateLimitSection(p) {
+        const rem = (p.rate_limit_remaining !== undefined && p.rate_limit_remaining !== null) ? Number(p.rate_limit_remaining) : 500;
+        const maxLimit = (p.rate_limit_max !== undefined && p.rate_limit_max !== null) ? Math.max(500, Number(p.rate_limit_max), rem) : Math.max(500, rem);
+        const remPct = Math.min(100, Math.max(0, (rem / maxLimit) * 100));
+
+        let barColor = '#2da44e';
+        let statusText = 'Normal';
+        let statusColor = '#2da44e';
+        if (rem < 20) {
+            barColor = '#cf222e';
+            statusText = 'Kritisch';
+            statusColor = '#cf222e';
+        } else if (rem <= 100) {
+            barColor = '#bf8700';
+            statusText = 'Mäßig';
+            statusColor = '#bf8700';
+        }
+
+        const isWaiting429 = Boolean(p.rate_limit_waiting);
+        const sRem = p.rate_limit_sleep_remaining || 30;
+        const cardCls = isWaiting429 ? 'sync-blink-rate-limit' : '';
+        const waitBanner = isWaiting429
+            ? `<div class="sync-rate-limit-wait-banner" style="margin-top: 6px; font-size: 11.5px; color: #cf222e; font-weight: 700; text-align: center; background: #ffebe9; padding: 4px 8px; border-radius: 4px; border: 1px solid #ff8182;">⏳ Rate-Limit (HTTP 429) – Pausiere ${sRem} Sekunden...</div>`
+            : '';
+
+        return `
+            <div class="sync-rate-limit-card ${cardCls}" style="background: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 6px; padding: 7px 12px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; margin-bottom: 4px;">
+                    <span style="font-weight: 600; color: #57606a;">⚡ API Rate-Limit: ${rem} / ${maxLimit} Requests frei</span>
+                    <span style="font-weight: 700; color: ${statusColor};">${statusText}</span>
+                </div>
+                <div style="height: 6px; background: #e1e4e8; border-radius: 3px; overflow: hidden;">
+                    <div style="height: 100%; width: ${remPct}%; background-color: ${barColor}; transition: width 0.3s ease, background-color 0.3s ease; border-radius: 3px;"></div>
+                </div>
+                ${waitBanner}
+            </div>
+        `;
+    }
+
+    function renderTaskCard(task, options) {
+        if (!task) return '';
+        const opts = options || {};
+        const mode = opts.mode || 'sync';
+        const showStopButton = opts.showStopButton !== false;
+        const onStopFnName = opts.onStopFnName || 'stopActiveSyncTask';
+        const showFiles = Boolean(opts.showFiles);
+        const showLatestLog = Boolean(opts.showLatestLog);
+        const taskId = task.task_id || '';
+        const safeTidAttr = escapeHtml(taskId);
+        const stopOnClick = `${onStopFnName}('${safeTidAttr}')`;
+        const status = task.status || 'running';
+
+        // 0. Kompakte Abschluss-Karte für beendete Tasks (Debug-Ansicht)
+        if (opts.collapsibleFinished && (status === 'completed' || status === 'stopped' || status === 'error')) {
+            const stMap = {
+                completed: { icon: '✅', label: 'Abgeschlossen', color: '#1a7f37', bg: '#dafbe1' },
+                stopped: { icon: '🛑', label: 'Gestoppt', color: '#9a6700', bg: '#fff8c5' },
+                error: { icon: '❌', label: 'Fehler', color: '#cf222e', bg: '#ffebe9' }
+            };
+            const stInfo = stMap[status] || stMap.completed;
+            const fileCount = Array.isArray(task.new_files) ? task.new_files.length : 0;
+            const filesHtml = showFiles ? renderCreatedFilesBox(task, opts) : '';
+            const logHtml = task.latest_log
+                ? `<div class="sync-latest-log" title="${escapeHtml(task.latest_log)}">📋 ${escapeHtml(task.latest_log)}</div>`
+                : '';
+
+            return `
+                <details class="sync-finished-card status-${escapeHtml(status)}" data-task-id="${safeTidAttr}">
+                    <summary>
+                        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                            <span class="sync-badge" style="background: ${stInfo.bg}; color: ${stInfo.color};">${stInfo.icon} ${stInfo.label}</span>
+                            ${renderAdminMetaHeader(task)}
+                        </div>
+                        <div style="display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: #57606a;">
+                            ${fileCount > 0 ? `<span class="sync-badge" style="background: #eef5fa; color: #004488;">📄 ${fileCount} Datei${fileCount === 1 ? '' : 'en'}</span>` : ''}
+                            <span>▾ Details</span>
+                        </div>
+                    </summary>
+                    <div style="margin-top: 8px;">
+                        ${logHtml}
+                        ${filesHtml}
+                    </div>
+                </details>
+            `;
+        }
+
+        // 1. Warteschlangen-Ansicht
+        if (task.is_waiting || status === 'waiting') {
+            const pos = task.queue_pos || 1;
+            const tot = Math.max(1, task.total_waiting || pos);
+            const stopBtn = showStopButton
+                ? `<button type="button" class="sync-btn-stop" onclick="${stopOnClick}">🛑 Abbrechen</button>`
+                : '';
+            const debugMeta = (mode === 'debug')
+                ? `<div style="margin-bottom: 10px;">${renderAdminMetaHeader(task)}</div>`
+                : '';
+            const waitSubtitle = (mode === 'polyline')
+                ? 'Ein anderer Download läuft gerade – Polyline-Download startet direkt danach...'
+                : 'Server verarbeitet gerade eine andere Anfrage – bitte kurz warten...';
+
+            return `
+                <div class="sync-queue-card" data-task-id="${safeTidAttr}" style="margin-bottom: 12px;">
+                    ${debugMeta}
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <span class="sync-pulse-anim" style="font-size: 22px;">⏳</span>
+                            <div>
+                                <div style="font-weight: 700; color: #b78103; font-size: 14.5px;">In der Warteschlange</div>
+                                <div style="font-size: 12.5px; color: #744210;">${waitSubtitle}</div>
+                            </div>
+                        </div>
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <span style="background: #ff9800; color: white; padding: 5px 12px; border-radius: 20px; font-size: 12px; font-weight: bold; letter-spacing: 0.3px;">
+                                Platz ${pos} von ${tot} Wartenden
+                            </span>
+                            ${stopBtn}
+                        </div>
+                    </div>
+                    <div style="height: 10px; border-radius: 5px; background: #ffe082; overflow: hidden;">
+                        <div class="sync-striped-bar" style="height: 100%; width: 100%; background-color: #ff9800;"></div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // 2. Aktive Ausführung
+        const p = task.progress || {
+            user_index: 1,
+            user_total: (task.target_users && task.target_users.length) || 1,
+            current_user: (task.target_users && task.target_users[0]) || task.creator || 'User',
+            step_index: 1,
+            step_count: (mode === 'polyline' || task.source === 'polyline_map' || task.source === 'debug') ? 1 : 3,
+            step_name: 'Initialisierung',
+            overall_percent: 0,
+            step_current: 0,
+            step_total: 0,
+            step_percent: 0,
+            step_detail: 'Initialisierung...',
+            rate_limit_remaining: 500,
+            rate_limit_max: 500,
+            rate_limit_waiting: false,
+            eta_seconds: null
+        };
+
+        const stepCount = Number(p.step_count || ((mode === 'polyline' || task.source === 'polyline_map' || task.source === 'debug') ? 1 : 3));
+        const isSingleStep = (mode === 'polyline' || stepCount <= 1);
+        const isFinished = (status === 'completed' || status === 'stopped' || status === 'error');
+        const stopBtn = (showStopButton && !isFinished)
+            ? `<button type="button" class="sync-btn-stop" onclick="${stopOnClick}">🛑 Stopp</button>`
+            : '';
+
+        // Kopfzeile
+        let headerHtml = '';
+        if (mode === 'polyline') {
+            let icon = '🗺️';
+            let titleText = 'Lade fehlende Streckenverläufe (Polylines)...';
+            if (status === 'completed') {
+                icon = '✅';
+                titleText = 'Streckenverläufe erfolgreich geladen!';
+            } else if (status === 'stopped') {
+                icon = '🛑';
+                titleText = 'Polyline-Download gestoppt – bisherige Strecken werden angezeigt';
+            } else if (status === 'error') {
+                icon = '❌';
+                titleText = 'Fehler beim Polyline-Download';
+            }
+            headerHtml = `
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px;">
+                    <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto;">
+                        <span style="font-size: 18px; flex-shrink: 0;">${icon}</span>
+                        <span style="font-weight: 700; color: #1f2328; font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${titleText}</span>
+                    </div>
+                    <div style="flex-shrink: 0;">${stopBtn}</div>
+                </div>
+            `;
+        } else if (mode === 'debug') {
+            headerHtml = `
+                <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 10px;">
+                    <div style="min-width: 0; flex: 1 1 auto;">
+                        ${renderAdminMetaHeader(task)}
+                        <div style="font-weight: 700; color: #1f2328; font-size: 13.5px; margin-top: 6px;">
+                            ${isSingleStep ? '⚙️' : '🚀'} ${escapeHtml(p.step_name || task.type || 'Verarbeitung')}
+                            ${!isSingleStep ? ` · Account ${p.user_index || 1} von ${p.user_total || 1}: @${escapeHtml(p.current_user || '')}` : ''}
+                        </div>
+                    </div>
+                    <div style="flex-shrink: 0;">${stopBtn}</div>
+                </div>
+            `;
+        } else {
+            headerHtml = `
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px;">
+                    <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto;">
+                        <span style="font-size: 18px; flex-shrink: 0;">🚀</span>
+                        <span style="font-weight: 700; color: #1f2328; font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                            Synchronisiere Account ${p.user_index || 1} von ${p.user_total || 1}: @${escapeHtml(p.current_user || '')}
+                        </span>
+                    </div>
+                    <div style="flex-shrink: 0;">${stopBtn}</div>
+                </div>
+            `;
+        }
+
+        // ETA Badge
+        let etaBg = '#f6f8fa';
+        let etaColor = '#57606a';
+        let etaBorder = '#d0d7de';
+        let etaTitle = '';
+        let etaInner = '<div>⏱️ Restzeit: Wird berechnet...</div>';
+
+        if (status === 'completed') {
+            etaBg = '#dafbe1';
+            etaColor = '#1a7f37';
+            etaBorder = '#4ac26b';
+            etaInner = '<div>✅ Abgeschlossen</div>';
+        } else if (status === 'stopped') {
+            etaBg = '#fff8c5';
+            etaColor = '#9a6700';
+            etaBorder = '#d4a72c';
+            etaInner = '<div>🛑 Vom Benutzer gestoppt (bereits geladene Daten gespeichert)</div>';
+        } else if (status === 'error') {
+            etaBg = '#ffebe9';
+            etaColor = '#cf222e';
+            etaBorder = '#ff8182';
+            etaInner = '<div>❌ Prozess mit Fehler beendet</div>';
+        } else if (p.eta_seconds !== null && p.eta_seconds !== undefined && (isSingleStep || (p.step_index || 0) > 1)) {
+            const formattedEta = formatEta(p.eta_seconds);
+            const infoText = p.eta_based_on_history
+                ? `Gelernt aus ${p.eta_sample_count} Läufen`
+                : 'Erste Schätzung (Kalibrierung läuft)';
+            etaInner = `<div>⏱️ <strong>Verbleibend: ${formattedEta}</strong> <span style="opacity: 0.85; margin-left: 4px;">(${escapeHtml(infoText)})</span></div>`;
+            etaTitle = `Berechnet aus historischen Raten & Live-Geschwindigkeit inklusive erwarteter API-Pausen (${infoText}).`;
+            etaColor = '#0969da';
+            etaBg = '#ddf4ff';
+            etaBorder = '#54aeff';
+        } else if (!isSingleStep && p.step_name === 'Erstelle Auswertungen') {
+            etaInner = '<div>🎨 Erstelle angeforderte Auswertungsdateien...</div>';
+            etaColor = '#0969da';
+            etaBg = '#ddf4ff';
+            etaBorder = '#54aeff';
+        } else if (!isSingleStep && (p.step_index || 1) <= 1) {
+            etaInner = '<div>⏱️ Restzeit: Wird nach Schritt 1 berechnet...</div>';
+            etaTitle = 'In Schritt 1 werden die Statusse ermittelt. Sobald das genaue Mengengerüst steht, startet die sekundengenaue Restzeitschätzung.';
+        }
+
+        const etaHtml = `
+            <div style="display: block; width: 100%; box-sizing: border-box; text-align: left; padding: 6px 10px; font-size: 12px; line-height: 1.4; border-radius: 6px; margin-bottom: 12px; background: ${etaBg}; color: ${etaColor}; border: 1px solid ${etaBorder};" title="${escapeHtml(etaTitle)}">
+                ${etaInner}
+            </div>
+        `;
+
+        // Fortschrittsbalken
+        let progressHtml = '';
+        if (isSingleStep) {
+            const sTot = Number(p.step_total || 0);
+            const sCurr = Number(p.step_current || 0);
+            const sPct = (status === 'completed')
+                ? 100
+                : (p.step_percent !== undefined && p.step_percent !== null ? Number(p.step_percent) : (sTot > 0 ? Math.round((sCurr / sTot) * 100) : 0));
+            const clampedPct = Math.min(100, Math.max(0, sPct));
+            const labelRight = (mode === 'polyline')
+                ? (sTot > 0 ? `${sCurr} / ${sTot} Streckenverläufe (${clampedPct}%)` : `${clampedPct}%`)
+                : (sTot > 0 ? `${sCurr} / ${sTot} (${clampedPct}%)` : `${clampedPct}%`);
+            const detailLeft = escapeHtml(p.step_detail || p.step_name || 'Verarbeite...');
+            const barExtraClass = (status !== 'completed' && sTot <= 0) ? 'sync-striped-bar' : '';
+            const barWidth = (status !== 'completed' && sTot <= 0) ? (clampedPct || 30) : clampedPct;
+
+            progressHtml = `
+                <div style="margin-bottom: 14px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; color: #24292f; margin-bottom: 5px; gap: 8px;">
+                        <span style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${detailLeft}</span>
+                        <span style="font-weight: 700; color: #0969da; font-size: 12px; white-space: nowrap;">${labelRight}</span>
+                    </div>
+                    <div style="position: relative; height: 12px; background: #e9ecef; border-radius: 6px; overflow: hidden;">
+                        <div class="${barExtraClass}" style="height: 100%; width: ${barWidth}%; background: linear-gradient(90deg, #004488, #28a745); transition: width 0.3s ease; border-radius: 6px;"></div>
+                    </div>
+                </div>
+            `;
+        } else {
+            const stepNames = [
+                '1. Statusse sammeln',
+                '2. Zwischenhalte laden',
+                '3. Fahrten berechnen'
+            ];
+            const sIdx = Number(p.step_index || 0);
+            const pillsHtml = stepNames.map((label, idx) => {
+                const n = idx + 1;
+                let cls = 'pending';
+                let text = label;
+                if (sIdx > n || status === 'completed') {
+                    cls = 'completed';
+                    text = `✓ ${label}`;
+                } else if (sIdx === n && status !== 'completed') {
+                    cls = 'active';
+                    text = `⏳ ${label}`;
+                }
+                return `<div class="sync-step-pill ${cls}">${text}</div>`;
+            }).join('');
+
+            const overallPct = (status === 'completed') ? 100 : Math.min(100, Math.max(0, Number(p.overall_percent || 0)));
+            const sTot = Number(p.step_total || 0);
+            const sCurr = Number(p.step_current || 0);
+            const isExportPhase = (p.step_name === 'Erstelle Auswertungen');
+            const overallSubtitle = isExportPhase
+                ? 'Gesamtfortschritt inkl. Auswertungs-Export'
+                : 'Gesamtfortschritt über alle User &amp; Schritte';
+
+            let stepPct = 0;
+            let stepCountText = '0%';
+            let stepBarCls = '';
+            if (status === 'completed') {
+                stepPct = 100;
+                stepCountText = '100%';
+            } else if (sTot > 0) {
+                stepPct = (p.step_percent !== undefined && p.step_percent !== null) ? Number(p.step_percent) : Math.round((sCurr / sTot) * 100);
+                stepPct = Math.min(100, Math.max(0, stepPct));
+                stepCountText = `${sCurr} / ${sTot} (${stepPct}%)`;
+            } else {
+                stepBarCls = 'sync-striped-bar';
+                stepPct = Number(p.step_percent || 30);
+                stepCountText = `${stepPct}%`;
+            }
+
+            progressHtml = `
+                <div style="margin-bottom: 14px;">
+                    <div class="sync-stepper-grid">${pillsHtml}</div>
+                    <div style="position: relative; height: 12px; background: #e9ecef; border-radius: 6px; overflow: hidden;">
+                        <div style="height: 100%; width: ${overallPct}%; background: linear-gradient(90deg, #004488, #28a745); transition: width 0.3s ease; border-radius: 6px;"></div>
+                    </div>
+                    <div style="display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; font-weight: 600; color: #57606a; margin-top: 4px;">
+                        <span>${overallSubtitle}</span>
+                        <span style="color: #1f2328; font-size: 12px; font-weight: 700;">${overallPct}%</span>
+                    </div>
+                </div>
+                <div style="margin-bottom: 14px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; color: #24292f; margin-bottom: 5px; gap: 8px;">
+                        <span style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 75%;">${escapeHtml(p.step_detail || p.step_name || 'Verarbeite...')}</span>
+                        <span style="font-weight: 700; color: #4363d8; font-size: 12px; white-space: nowrap;">${stepCountText}</span>
+                    </div>
+                    <div style="height: 8px; background: #e9ecef; border-radius: 4px; overflow: hidden; position: relative;">
+                        <div class="${stepBarCls}" style="height: 100%; width: ${stepPct}%; background: #4363d8; transition: width 0.3s ease; border-radius: 4px;"></div>
+                    </div>
+                </div>
+            `;
+        }
+
+        const rateHtml = renderRateLimitSection(p);
+        const logHtml = (showLatestLog && task.latest_log)
+            ? `<div class="sync-latest-log" title="${escapeHtml(task.latest_log)}">📋 ${escapeHtml(task.latest_log)}</div>`
+            : '';
+        const filesHtml = showFiles ? renderCreatedFilesBox(task, opts) : '';
+
+        return `
+            <div class="sync-active-card" data-task-id="${safeTidAttr}" style="margin-bottom: 12px;">
+                ${headerHtml}
+                ${etaHtml}
+                ${progressHtml}
+                ${rateHtml}
+                ${logHtml}
+                ${filesHtml}
+            </div>
+        `;
+    }
+
+    window.SyncCardUI = {
+        renderTaskCard: renderTaskCard,
+        renderCreatedFilesBox: renderCreatedFilesBox,
+        formatEta: formatEta,
+        escapeHtml: escapeHtml
+    };
+})();
+</script>

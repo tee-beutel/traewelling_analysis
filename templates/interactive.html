@@ -553,6 +553,23 @@
             font-size: 10.5px; font-weight: 700; color: var(--primary); background: #dbeafe;
             border-radius: 4px; padding: 1px 5px; margin-left: 6px;
         }
+        .inspector-stop-popup {
+            font-size: 12px; line-height: 1.45; min-width: 195px; max-width: 265px; color: #1e293b;
+        }
+        .inspector-stop-popup-title {
+            font-weight: 700; font-size: 13px; color: var(--primary); margin-bottom: 3px;
+            display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
+        }
+        .inspector-stop-popup-meta {
+            font-size: 11px; color: #64748b; margin-bottom: 6px;
+        }
+        .inspector-stop-popup-grid {
+            display: grid; grid-template-columns: auto 1fr; gap: 4px 8px; align-items: baseline;
+            border-top: 1px solid #e2e8f0; padding-top: 6px;
+        }
+        .inspector-stop-popup-lbl {
+            color: #64748b; font-weight: 600; white-space: nowrap; font-size: 11.5px;
+        }
 
         /* Popups in nativen Karten */
         .map-popup-trip-list {
@@ -982,6 +999,9 @@
                         <div class="table-subtitle" id="currentSheetSubtitle">Lade Daten...</div>
                     </div>
                     <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                        <label id="geoIncludeInterLabel" style="display:none; align-items:center; gap:5px; font-size:12.5px; font-weight:600; color:#334155; cursor:pointer; background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px; padding:4px 9px;" title="Schließt Zwischenhalte (Via-Halte aus trip_stopovers) in die Auswertung ein">
+                            <input type="checkbox" id="geoIncludeInterToggle" onchange="onGeoIncludeInterChange(this.checked)"> Zwischenhalte (Via) einbeziehen
+                        </label>
                         <input type="text" id="tableSearchInput" class="form-control" style="width: 210px;" placeholder="🔍 In Tabelle filtern..." oninput="filterRenderedTable()">
                         <div style="position: relative; display: inline-block;">
                             <button type="button" class="btn btn-sm btn-outline" id="pinMenuBtn" onclick="togglePinMenu(event)" title="Spalten &amp; Zeilen fixieren">
@@ -1129,6 +1149,7 @@
                     <div id="polylineLoadingText">Lade Streckendaten...</div>
                 </div>
             </div>
+            <div id="polylineSyncWidgetContainer" style="display: none; margin-top: 14px;"></div>
         </div>
     </div>
 
@@ -1161,6 +1182,7 @@
                         <option value="hub">Hub-Distanz-Wert</option>
                     </select>
                 </label>
+                <label title="Schließt durchfahrene Zwischenhaltestellen (Via) aus trip_stopovers ein"><input type="checkbox" id="stopsIncludeInter" onchange="loadNativeStopsMap()"> Zwischenhaltestellen (Via) einschließen</label>
                 <label><input type="checkbox" id="stopsShowHubs" onchange="rerenderStopsOverlays()"> Haupthaltestellen umkreisen</label>
                 <label><input type="checkbox" id="stopsShowRadii" onchange="rerenderStopsOverlays()"> Aktionsradius einzeichnen</label>
                 <label><input type="checkbox" id="stopsShowBounds" onchange="rerenderStopsOverlays()"> Extrema-Box einzeichnen</label>
@@ -1629,6 +1651,22 @@
         selectSheetConfig(cfg, true);
     }
 
+    function syncGeoIncludeInterUI() {
+        const lbl = document.getElementById('geoIncludeInterLabel');
+        const chk = document.getElementById('geoIncludeInterToggle');
+        if (!lbl || !chk) return;
+        const stype = currentSheetConfig && currentSheetConfig.type;
+        const supports = (stype === 'geo' || stype === 'extended_stats');
+        lbl.style.display = supports ? 'inline-flex' : 'none';
+        chk.checked = Boolean(currentSheetConfig && currentSheetConfig.include_inter);
+    }
+
+    function onGeoIncludeInterChange(checked) {
+        if (!currentSheetConfig) return;
+        currentSheetConfig.include_inter = Boolean(checked);
+        executeInteractiveQuery();
+    }
+
     function selectSheetConfig(cfg, saveHistory = true) {
         const sb = document.querySelector('.sidebar-card');
         if (sb && sb.classList.contains('mobile-open')) {
@@ -1641,6 +1679,7 @@
         }
         currentSheetConfig = JSON.parse(JSON.stringify(cfg));
         currentSortCol = null;
+        syncGeoIncludeInterUI();
         if (activeModule !== 'tables') {
             switchModule('tables', false);
         }
@@ -1668,6 +1707,7 @@
         activeFilters = prev.filters;
         document.getElementById('modeBtnUser').classList.toggle('active', analysisMode === 'user');
         document.getElementById('modeBtnShared').classList.toggle('active', analysisMode === 'shared');
+        syncGeoIncludeInterUI();
         updateBreadcrumbUI();
         renderSidebarSheets();
         reloadCurrentModule();
@@ -1687,20 +1727,22 @@
         reloadCurrentModule();
     }
 
-    function addOrUpdateFilter(col, val, labelText, op) {
+    function addOrUpdateFilter(col, val, labelText, op, extraProps = null) {
         const filterOp = op || null;
+        const extra = (extraProps && typeof extraProps === 'object') ? extraProps : {};
         const existingIdx = activeFilters.findIndex(f => f.col === col && (f.op || null) === filterOp && String(f.val) === String(val));
         if (existingIdx === -1) {
             const sameColAndOpIdx = activeFilters.findIndex(f => f.col === col && (f.op || null) === filterOp);
             if (filterOp && sameColAndOpIdx !== -1) {
-                activeFilters[sameColAndOpIdx] = { col, val, op: filterOp, label: labelText };
+                activeFilters[sameColAndOpIdx] = { col, val, op: filterOp, label: labelText, ...extra };
             } else {
-                const item = { col, val, label: labelText };
+                const item = { col, val, label: labelText, ...extra };
                 if (filterOp) item.op = filterOp;
                 activeFilters.push(item);
             }
         } else {
             activeFilters[existingIdx].label = labelText;
+            Object.assign(activeFilters[existingIdx], extra);
         }
         updateBreadcrumbUI();
     }
@@ -2578,17 +2620,32 @@
         // 6. Geografie-Tabellen (Länder, Städte, Bundesländer, Kreise)
         if (stype === 'geo') {
             const geoKey = currentSheetConfig.geo_column || 'countryName';
+            const includeInter = Boolean(currentSheetConfig && currentSheetConfig.include_inter);
             const firstCol = (lastQueryResult?.columns || []).find(k => k !== 'Platz' && k !== 'Besuche') || Object.keys(row).find(k => k !== 'Platz' && k !== 'Besuche');
             const placeName = row[firstCol];
             if (placeName && colName === firstCol) {
-                const rowFilters = [{ col: `geo_${geoKey}`, val: placeName, label: `${geoColumns[geoKey] || geoKey}: ${placeName}` }];
+                const filterObj = {
+                    col: `geo_${geoKey}`,
+                    val: placeName,
+                    label: `${geoColumns[geoKey] || geoKey}: ${placeName}` + (includeInter ? ' (inkl. Via)' : '')
+                };
+                if (includeInter) filterObj.include_inter = true;
+                const rowFilters = [filterObj];
                 const encFilters = encodeURIComponent(JSON.stringify(rowFilters));
                 return `<span class="group-cell-btn" onclick="openDrillPopover(event, '${encFilters}', '${escapeHtml(placeName)}')">🌍 ${escapeHtml(placeName)} ▾</span>`;
             }
             if (placeName && colName === 'Besuche') {
-                const rowFilters = [{ col: `geo_${geoKey}`, val: placeName, label: `${geoColumns[geoKey] || geoKey}: ${placeName}` }];
+                const filterObj = {
+                    col: `geo_${geoKey}`,
+                    val: placeName,
+                    label: `${geoColumns[geoKey] || geoKey}: ${placeName}` + (includeInter ? ' (inkl. Via)' : '')
+                };
+                if (includeInter) filterObj.include_inter = true;
+                const rowFilters = [filterObj];
                 const encFilters = encodeURIComponent(JSON.stringify(rowFilters));
-                return `<span class="drill-metric-pill" onclick="drillToTarget('${encFilters}', 'stops', [], 'Haltestellen in ${escapeHtml(placeName)}')">${escapeHtml(dispVal)} 🚏</span>`;
+                const targetType = includeInter ? 'stops_via' : 'stops';
+                const targetTitle = includeInter ? `Haltestellen (inkl. Via) in ${placeName}` : `Haltestellen in ${placeName}`;
+                return `<span class="drill-metric-pill" onclick="drillToTarget('${encFilters}', '${targetType}', [], '${escapeHtml(targetTitle)}')">${escapeHtml(dispVal)} 🚏</span>`;
             }
         }
 
@@ -2665,7 +2722,7 @@
                     tomUserSelect.setValue([f.val]);
                 }
             } else {
-                addOrUpdateFilter(f.col, f.val, f.label);
+                addOrUpdateFilter(f.col, f.val, f.label, f.op || null, f.include_inter ? { include_inter: true } : null);
             }
         });
 
@@ -2729,7 +2786,11 @@
         closeDrillPopover();
         if (!popoverContext) return;
         pushDrillHistory();
-        popoverContext.forEach(f => addOrUpdateFilter(f.col, f.val, f.label));
+        popoverContext.forEach(f => addOrUpdateFilter(f.col, f.val, f.label, f.op || null, f.include_inter ? { include_inter: true } : null));
+        if (visualModule === 'stops_map' && popoverContext.some(f => f.include_inter)) {
+            const chk = document.getElementById('stopsIncludeInter');
+            if (chk) chk.checked = true;
+        }
         switchModule(visualModule);
     }
 
@@ -2803,7 +2864,9 @@
                     <option value="arrivalDelay">Ankunftsverspätung</option>
                     <option value="departureDelay">Abfahrtsverspätung</option>
                     <option value="geo_countryName">Land (Start oder Ziel)</option>
+                    <option value="geo_via_countryName">Land (Start, Ziel oder Via)</option>
                     <option value="geo_city">Stadt (Start oder Ziel)</option>
+                    <option value="geo_via_city">Stadt (Start, Ziel oder Via)</option>
                 </optgroup>`;
             }
             el.innerHTML = html;
@@ -3333,6 +3396,7 @@
         if (modName === 'polyline') {
             ensurePolylineMapInit();
             setTimeout(() => { if (polylineMap) polylineMap.invalidateSize(); }, 50);
+            if (typeof checkActivePolylineDownloadTask === 'function') checkActivePolylineDownloadTask();
             if (autoLoad) loadNativePolylineMap();
             return;
         }
@@ -3456,13 +3520,17 @@
     const polylineMetaCache = createLruCache(15);
     const stopsDataCache = createLruCache(15);
 
-    function buildCanonicalMapFilterKey(users, startDate, endDate, filters) {
-        return JSON.stringify({
+    function buildCanonicalMapFilterKey(users, startDate, endDate, filters, extra = null) {
+        const keyObj = {
             users: [...users].sort(),
             start_date: startDate || '',
             end_date: endDate || '',
             filters: filters || []
-        });
+        };
+        if (extra && typeof extra === 'object') {
+            Object.assign(keyObj, extra);
+        }
+        return JSON.stringify(keyObj);
     }
 
     function clearInteractiveMapCaches(evictStatusId = null) {
@@ -3539,17 +3607,21 @@
             btnEl.disabled = true;
             btnEl.textContent = '⏳ Erstelle HTML...';
         }
+        const payload = {
+            visual_type: visualType,
+            users: users,
+            start_date: startDate,
+            end_date: endDate,
+            filters: activeFilters,
+            lite_version: false
+        };
+        if (visualType === 'stops_map') {
+            payload.include_inter = Boolean(document.getElementById('stopsIncludeInter')?.checked);
+        }
         fetch('/api/interactive/visual', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                visual_type: visualType,
-                users: users,
-                start_date: startDate,
-                end_date: endDate,
-                filters: activeFilters,
-                lite_version: false
-            })
+            body: JSON.stringify(payload)
         })
         .then(r => r.json())
         .then(d => {
@@ -3957,6 +4029,146 @@
         content.innerHTML = html || '<div style="color:#777; font-size:11.5px;">Keine Daten</div>';
     }
 
+    let polylineDownloadTaskId = null;
+    let polylineDownloadPollTimer = null;
+    let polylineDownloadHideTimer = null;
+
+    function renderPolylineSyncCard(taskObj) {
+        const container = document.getElementById('polylineSyncWidgetContainer');
+        if (!container || !window.SyncCardUI) return;
+        container.innerHTML = window.SyncCardUI.renderTaskCard(taskObj, {
+            mode: 'polyline',
+            showStopButton: true,
+            onStopFnName: 'stopPolylineDownload',
+            collapsibleFinished: false,
+            showFiles: false,
+            showLatestLog: false
+        });
+        container.style.display = 'block';
+    }
+
+    function hidePolylineSyncWidgetLater(delayMs = 3000) {
+        if (polylineDownloadHideTimer) clearTimeout(polylineDownloadHideTimer);
+        polylineDownloadHideTimer = setTimeout(() => {
+            if (polylineDownloadTaskId) return;
+            const container = document.getElementById('polylineSyncWidgetContainer');
+            if (container) {
+                container.style.display = 'none';
+                container.innerHTML = '';
+            }
+        }, delayMs);
+    }
+
+    window.stopPolylineDownload = function(taskIdParam) {
+        const tid = taskIdParam || polylineDownloadTaskId;
+        if (!tid) return;
+        const container = document.getElementById('polylineSyncWidgetContainer');
+        if (container) {
+            const btn = container.querySelector('.sync-btn-stop');
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = '⏳ Stoppe...';
+            }
+        }
+        fetch('/stop_task/' + encodeURIComponent(tid), { method: 'POST' })
+            .catch(err => console.warn('Stop polyline download failed:', err));
+    };
+
+    async function fetchAndCacheDbOnlyPolylines(statusIds, signal = null) {
+        if (!statusIds || statusIds.length === 0) return;
+        const opts = {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status_ids: statusIds, db_only: true })
+        };
+        if (signal) opts.signal = signal;
+        const res = await fetch('/api/interactive/map/polyline_geoms', opts);
+        const gData = await res.json();
+        if (gData.error) throw new Error(gData.error);
+        const geomsObj = gData.geoms || {};
+        for (const [sidStr, encList] of Object.entries(geomsObj)) {
+            const sid = Number(sidStr);
+            const decoded = [];
+            for (let j = 0; j < (encList || []).length; j++) {
+                const arr = decodeEncodedPolylineToInt32(encList[j]);
+                if (arr.length >= 4) decoded.push(arr);
+            }
+            window.polylineGeomCache.set(sid, decoded);
+        }
+    }
+
+    function attachPolylineDownloadPolling(taskId) {
+        if (!taskId) return;
+        if (polylineDownloadHideTimer) {
+            clearTimeout(polylineDownloadHideTimer);
+            polylineDownloadHideTimer = null;
+        }
+        if (polylineDownloadPollTimer) {
+            clearInterval(polylineDownloadPollTimer);
+            polylineDownloadPollTimer = null;
+        }
+        polylineDownloadTaskId = taskId;
+
+        const pollOnce = () => {
+            fetch('/task_status/' + encodeURIComponent(taskId))
+                .then(r => r.json())
+                .then(async st => {
+                    const cardData = Object.assign({ task_id: taskId }, st);
+                    renderPolylineSyncCard(cardData);
+
+                    if (st.status === 'completed' || st.status === 'stopped' || st.status === 'error') {
+                        if (polylineDownloadPollTimer) {
+                            clearInterval(polylineDownloadPollTimer);
+                            polylineDownloadPollTimer = null;
+                        }
+                        polylineDownloadTaskId = null;
+
+                        if (polylineCurrentMeta && Array.isArray(polylineCurrentMeta.trips)) {
+                            const uncachedIds = polylineCurrentMeta.trips
+                                .map(t => t.id)
+                                .filter(id => !window.polylineGeomCache.has(id));
+                            if (uncachedIds.length > 0) {
+                                try {
+                                    await fetchAndCacheDbOnlyPolylines(uncachedIds);
+                                } catch (e) {
+                                    console.warn('Fehler beim Nachladen der DB-Polylines:', e);
+                                }
+                            }
+                            if (st.status === 'completed') {
+                                polylineCurrentMeta.missing_db_ids = [];
+                            } else {
+                                polylineCurrentMeta.missing_db_ids = polylineCurrentMeta.trips
+                                    .map(t => t.id)
+                                    .filter(id => !window.polylineGeomCache.has(id));
+                            }
+                            rerenderPolylineFromState();
+                        }
+
+                        if (st.status === 'completed' || st.status === 'stopped') {
+                            hidePolylineSyncWidgetLater(3000);
+                        }
+                    }
+                })
+                .catch(err => console.warn('Polyline-Task Polling-Fehler:', err));
+        };
+
+        pollOnce();
+        polylineDownloadPollTimer = setInterval(pollOnce, 1000);
+    }
+
+    async function checkActivePolylineDownloadTask() {
+        if (polylineDownloadTaskId) return polylineDownloadTaskId;
+        try {
+            const res = await fetch('/api/active_task?source=polyline_map');
+            const d = await res.json();
+            if (d && d.active && d.task_id) {
+                attachPolylineDownloadPolling(d.task_id);
+                return d.task_id;
+            }
+        } catch (e) {}
+        return null;
+    }
+
     async function loadNativePolylineMap() {
         ensurePolylineMapInit();
         if (polylineAbortController) {
@@ -4027,36 +4239,14 @@
             }
         }
 
-        if (missingClientIds.length > 0) {
-            const missingDbCount = (meta.missing_db_ids || []).length;
-            if (missingDbCount > 0) {
-                setPolylineStatusBanner(`⏳ Lade <b>${missingDbCount}</b> neue Streckenverläufe von der Träwelling-API nach...`);
-                setPolylineLoading(true, `Lade ${missingDbCount} neue Polylines von Träwelling-API...`);
-            } else {
-                setPolylineLoading(true, `Lade ${missingClientIds.length} komprimierte Streckenverläufe...`);
-            }
+        const missingDbIds = Array.isArray(meta.missing_db_ids) ? meta.missing_db_ids : [];
+        const missingDbSet = new Set(missingDbIds);
+        const alreadyInDbClientIds = missingClientIds.filter(id => !missingDbSet.has(id));
+
+        if (alreadyInDbClientIds.length > 0) {
+            setPolylineLoading(true, `Lade ${alreadyInDbClientIds.length} gespeicherte Streckenverläufe...`);
             try {
-                const res = await fetch('/api/interactive/map/polyline_geoms', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ status_ids: missingClientIds }),
-                    signal
-                });
-                const gData = await res.json();
-                if (gData.error) throw new Error(gData.error);
-                const geomsObj = gData.geoms || {};
-                for (let i = 0; i < missingClientIds.length; i++) {
-                    const sid = missingClientIds[i];
-                    const encList = geomsObj[String(sid)] || [];
-                    const decoded = [];
-                    for (let j = 0; j < encList.length; j++) {
-                        const arr = decodeEncodedPolylineToInt32(encList[j]);
-                        if (arr.length >= 4) decoded.push(arr);
-                    }
-                    window.polylineGeomCache.set(sid, decoded);
-                }
-                // Wenn DB-IDs frisch geladen wurden, missing_db_ids im Cache leeren
-                meta.missing_db_ids = [];
+                await fetchAndCacheDbOnlyPolylines(alreadyInDbClientIds, signal);
             } catch (err) {
                 if (err.name === 'AbortError') return;
                 setPolylineLoading(false);
@@ -4067,6 +4257,35 @@
 
         if (signal.aborted) return;
         rerenderPolylineFromState();
+
+        if (missingDbIds.length > 0) {
+            const existingTaskId = await checkActivePolylineDownloadTask();
+            if (signal.aborted) return;
+            if (!existingTaskId) {
+                try {
+                    const startRes = await fetch('/api/interactive/map/start_polyline_download', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ status_ids: missingDbIds, users: users }),
+                        signal
+                    });
+                    const startData = await startRes.json();
+                    if (signal.aborted) return;
+                    if (startData.already_complete) {
+                        await fetchAndCacheDbOnlyPolylines(missingDbIds, signal);
+                        meta.missing_db_ids = [];
+                        rerenderPolylineFromState();
+                    } else if (startData.task_id) {
+                        attachPolylineDownloadPolling(startData.task_id);
+                    } else if (startData.error) {
+                        setPolylineStatusBanner(`<span style="color:var(--danger); font-weight:600;">⚠️ ${escapeHtml(startData.error)}</span>`);
+                    }
+                } catch (err) {
+                    if (err.name === 'AbortError') return;
+                    setPolylineStatusBanner(`<span style="color:var(--danger); font-weight:600;">⚠️ Polyline-Download konnte nicht gestartet werden: ${escapeHtml(err.message)}</span>`);
+                }
+            }
+        }
     }
 
     function rerenderPolylineFromState() {
@@ -4106,7 +4325,12 @@
             polylineLayerGroup.clearLayers();
             polylineRenderedLayers = [];
             polylineLastBounds = null;
-            setPolylineStatusBanner('ℹ️ Für die gefilterten Fahrten sind keine Streckenverläufe (Polylines) verfügbar.');
+            const pendingCount = (meta.missing_db_ids || []).length;
+            if (pendingCount > 0 && polylineDownloadTaskId) {
+                setPolylineStatusBanner(`⏳ Lade <b>${pendingCount}</b> fehlende Streckenverläufe (Polylines) im Hintergrund...`);
+            } else {
+                setPolylineStatusBanner('ℹ️ Für die gefilterten Fahrten sind keine Streckenverläufe (Polylines) verfügbar.');
+            }
             return;
         }
 
@@ -4181,8 +4405,12 @@
 
         const totalMs = elapsedMs + Math.round(performance.now() - tRender0);
         setPolylineLoading(false);
+        const pendingCount = (polylineCurrentMeta.missing_db_ids || []).length;
+        const extraBg = (pendingCount > 0 && polylineDownloadTaskId)
+            ? ` • ⏳ <b>${pendingCount}</b> weitere werden im Hintergrund geladen`
+            : '';
         setPolylineStatusBanner(
-            `✅ <b>${trips.length}</b> Fahrten • <b>${totalChains}</b> Ketten (aus ${rawSegCount} Segmenten) in <b>${totalMs} ms</b>`
+            `✅ <b>${trips.length}</b> Fahrten • <b>${totalChains}</b> Ketten (aus ${rawSegCount} Segmenten) in <b>${totalMs} ms</b>${extraBg}`
         );
     }
 
@@ -4544,15 +4772,20 @@
             return b.v - a.v;
         });
 
+        const includeInter = Boolean(stopsCurrentData && stopsCurrentData.include_inter);
+
         let html = `<div><b>${escapeHtml(stop.name)}</b></div><hr style="margin:5px 0;">`;
         html += `<div style="max-height:185px; overflow-y:auto; padding-right:5px;">`;
         for (let i = 0; i < sortedUsers.length; i++) {
             const pu = sortedUsers[i];
             const uColor = (userColors && userColors[pu.u]) || '#004488';
             const hdSuffix = pu.hdStr === '∞' ? '' : ' km';
+            const visitsDetail = (includeInter && pu.dv !== undefined && pu.vv !== undefined)
+                ? `${pu.v} Besuche (${pu.dv} Ein-/Ausstieg, ${pu.vv} Via)`
+                : `${pu.v} Besuche`;
             const valStr = valMode === 'hub'
-                ? `${escapeHtml(pu.hdStr)}${hdSuffix} / ${pu.v} Besuche`
-                : `${pu.v} Besuche / ${escapeHtml(pu.hdStr)}${hdSuffix}`;
+                ? `${escapeHtml(pu.hdStr)}${hdSuffix} / ${visitsDetail}`
+                : `${visitsDetail} / ${escapeHtml(pu.hdStr)}${hdSuffix}`;
             html += `<div style="margin-bottom:6px; font-size:12px;">`;
             html += `<span style="color:${uColor};">&#9608;</span> <b>${escapeHtml(pu.u)}</b>: ${valStr}`;
             html += `<br><span style="font-size:10.5px; color:#555; margin-left:14px;">Letzter Besuch: ${escapeHtml(pu.lv || 'Unbekannt')}</span>`;
@@ -4577,7 +4810,11 @@
         const stopName = decodeURIComponent(encodedStopName);
         if (stopsMap) stopsMap.closePopup();
         pushDrillHistory();
-        addOrUpdateFilter('any_stop', stopName, `Haltestelle: ${stopName}`);
+        const includeInter = Boolean(stopsCurrentData && stopsCurrentData.include_inter)
+            || Boolean(document.getElementById('stopsIncludeInter')?.checked);
+        const colKey = includeInter ? 'any_stop_via' : 'any_stop';
+        const chipLabel = includeInter ? `Haltestelle (inkl. Via): ${stopName}` : `Haltestelle: ${stopName}`;
+        addOrUpdateFilter(colKey, stopName, chipLabel);
         if (openJourneysSheet) {
             currentSheetConfig = {
                 sheet_name: `Fahrten (${stopName})`,
@@ -4586,6 +4823,7 @@
                 index: false
             };
             currentSortCol = null;
+            syncGeoIncludeInterUI();
             switchModule('tables', false);
             renderSidebarSheets();
             executeInteractiveQuery();
@@ -4675,7 +4913,8 @@
         const users = getSelectedUsers();
         const startDate = document.getElementById('startDate').value;
         const endDate = document.getElementById('endDate').value;
-        const cacheKey = buildCanonicalMapFilterKey(users, startDate, endDate, activeFilters);
+        const includeInter = Boolean(document.getElementById('stopsIncludeInter')?.checked);
+        const cacheKey = buildCanonicalMapFilterKey(users, startDate, endDate, activeFilters, { include_inter: includeInter });
 
         let data = stopsDataCache.get(cacheKey);
         if (!data) {
@@ -4688,7 +4927,8 @@
                         users: users,
                         start_date: startDate,
                         end_date: endDate,
-                        filters: activeFilters
+                        filters: activeFilters,
+                        include_inter: includeInter
                     }),
                     signal
                 });
@@ -4711,7 +4951,7 @@
         const stops = data.stops || [];
         const subtitle = document.getElementById('stopsMapSubtitle');
         if (subtitle) {
-            subtitle.textContent = `${stops.length} Haltestellen • User: ${users.join(', ')}` +
+            subtitle.textContent = `${stops.length} Haltestellen${includeInter ? ' (inkl. Via)' : ''} • User: ${users.join(', ')}` +
                 (activeFilters.length > 0 ? ` • ${activeFilters.length} aktive(r) Drill-Down-Filter` : '');
         }
 
@@ -4742,7 +4982,7 @@
         setStopsLoading(false);
         setStopsStatusBanner(
             stops.length > 0
-                ? `✅ <b>${stops.length}</b> Haltestellen aktiv (HiDPI Canvas • Klick auf Pin für Details &amp; Drill-Down)`
+                ? `✅ <b>${stops.length}</b> Haltestellen${includeInter ? ' (inkl. Via)' : ''} aktiv (HiDPI Canvas • Klick auf Pin für Details &amp; Drill-Down)`
                 : 'ℹ️ Keine Haltestellen für die aktuelle Filterauswahl gefunden.'
         );
     }
@@ -4874,7 +5114,129 @@
         }
     }
 
-    function renderStatusInspectorMap(statusId, journey) {
+    function isValidInspectorCoord(lat, lon) {
+        if (lat === null || lat === undefined || lon === null || lon === undefined) return false;
+        if (String(lat).trim() === '' || String(lon).trim() === '') return false;
+        const la = Number(lat);
+        const lo = Number(lon);
+        return Number.isFinite(la) && Number.isFinite(lo);
+    }
+
+    function fmtInspectorDelayBadge(delayVal) {
+        if (delayVal === null || delayVal === undefined || delayVal === '') return '';
+        const dNum = Number(delayVal);
+        if (Number.isNaN(dNum)) return '';
+        if (dNum > 0) return `<span class="stopover-delay-badge stopover-delay-late">+${dNum}'</span>`;
+        if (dNum < 0) return `<span class="stopover-delay-badge stopover-delay-early">${dNum}'</span>`;
+        return `<span class="stopover-delay-badge stopover-delay-ontime">±0'</span>`;
+    }
+
+    function fmtInspectorPlatformBadge(planned, real, fallbackPlat = null) {
+        const p = planned ? String(planned) : null;
+        const r = (real || fallbackPlat) ? String(real || fallbackPlat) : null;
+        if (p && r && p !== r) {
+            return `<span class="stopover-plat stopover-plat-changed" title="Gleiswechsel (${escapeHtml(p)} → ${escapeHtml(r)})">Gl. ${escapeHtml(p)} → ${escapeHtml(r)}</span>`;
+        }
+        if (r || p) {
+            return `<span class="stopover-plat">Gl. ${escapeHtml(r || p)}</span>`;
+        }
+        return '';
+    }
+
+    function fmtInspectorIsoFallbackTime(isoStr) {
+        if (!isoStr || typeof isoStr !== 'string') return null;
+        const d = new Date(isoStr);
+        if (Number.isNaN(d.getTime())) return null;
+        return d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+    }
+
+    function buildStopoverMapPopupHtml(s, opts = {}) {
+        const seg = s.segment || 'between';
+        const isCancelled = Boolean(s.cancelled);
+
+        let roleBadge = '';
+        if (seg === 'origin') roleBadge = `<span class="stopover-seg-badge" style="background:#dcfce7; color:#166534;">Start</span>`;
+        else if (seg === 'destination') roleBadge = `<span class="stopover-seg-badge" style="background:#fee2e2; color:#991b1b;">Ziel</span>`;
+        else if (seg === 'between') roleBadge = `<span class="stopover-seg-badge">Zwischenhalt</span>`;
+        else if (seg === 'before') roleBadge = `<span class="stopover-seg-badge" style="background:#f1f5f9; color:#475569;">Vorlauf</span>`;
+        else if (seg === 'after') roleBadge = `<span class="stopover-seg-badge" style="background:#f1f5f9; color:#475569;">Nachlauf</span>`;
+
+        const cancelBadge = isCancelled ? `<span class="stopover-cancelled-badge">Ausfall</span>` : '';
+
+        const metaParts = [];
+        if (s.city && String(s.city).trim() && String(s.city).trim() !== String(s.stopName || '').trim()) {
+            metaParts.push(`🏙️ ${escapeHtml(s.city)}`);
+        }
+        if (seg === 'between' && opts.betweenPos && opts.betweenTotal) {
+            metaParts.push(`Zwischenhalt ${opts.betweenPos} von ${opts.betweenTotal}`);
+        } else if (s.stopIndex !== null && s.stopIndex !== undefined) {
+            metaParts.push(`Zuglauf-Halt #${Number(s.stopIndex) + 1}`);
+        }
+
+        const fmtTimePair = (plan, real) => {
+            if (!plan && !real) return '';
+            if (plan && real && plan !== real) {
+                return `<span class="stopover-time-planned-struck">${escapeHtml(plan)}</span><b>${escapeHtml(real)}</b>`;
+            }
+            return `<b>${escapeHtml(real || plan)}</b>`;
+        };
+
+        const rows = [];
+        const arrPlan = s.arrivalPlannedLocal || fmtInspectorIsoFallbackTime(s.arrivalPlanned);
+        const arrReal = s.arrivalRealLocal || fmtInspectorIsoFallbackTime(s.arrivalReal);
+        if (arrPlan || arrReal) {
+            rows.push(`<span class="inspector-stop-popup-lbl">Ankunft:</span><span>${fmtTimePair(arrPlan, arrReal)}${fmtInspectorDelayBadge(s.arrivalDelay)}</span>`);
+        }
+
+        const depPlan = s.departurePlannedLocal || fmtInspectorIsoFallbackTime(s.departurePlanned);
+        const depReal = s.departureRealLocal || fmtInspectorIsoFallbackTime(s.departureReal);
+        if (depPlan || depReal) {
+            rows.push(`<span class="inspector-stop-popup-lbl">Abfahrt:</span><span>${fmtTimePair(depPlan, depReal)}${fmtInspectorDelayBadge(s.departureDelay)}</span>`);
+        }
+
+        const arrPlatBadge = fmtInspectorPlatformBadge(s.arrivalPlatformPlanned, s.arrivalPlatformReal, s.platform);
+        const depPlatBadge = fmtInspectorPlatformBadge(s.departurePlatformPlanned, s.departurePlatformReal, s.platform);
+        if (arrPlatBadge && depPlatBadge && arrPlatBadge !== depPlatBadge) {
+            rows.push(`<span class="inspector-stop-popup-lbl">Gleis An/Ab:</span><span>${arrPlatBadge} / ${depPlatBadge}</span>`);
+        } else if (seg === 'destination' && (arrPlatBadge || depPlatBadge)) {
+            rows.push(`<span class="inspector-stop-popup-lbl">Gleis/Steig:</span><span>${arrPlatBadge || depPlatBadge}</span>`);
+        } else if (depPlatBadge || arrPlatBadge) {
+            rows.push(`<span class="inspector-stop-popup-lbl">Gleis/Steig:</span><span>${depPlatBadge || arrPlatBadge}</span>`);
+        }
+
+        if (isCancelled) {
+            rows.push(`<span class="inspector-stop-popup-lbl">Status:</span><span style="color:#b71c1c; font-weight:700;">⚠️ Halt ausgefallen</span>`);
+        }
+
+        return `
+            <div class="inspector-stop-popup">
+                <div class="inspector-stop-popup-title">${escapeHtml(s.stopName || 'Unbekannt')}${roleBadge}${cancelBadge}</div>
+                ${metaParts.length > 0 ? `<div class="inspector-stop-popup-meta">${metaParts.join(' • ')}</div>` : ''}
+                ${rows.length > 0 ? `<div class="inspector-stop-popup-grid">${rows.join('')}</div>` : '<div style="color:#64748b; font-size:11.5px;">Keine weiteren Zeit-/Gleisdaten vorhanden.</div>'}
+            </div>
+        `;
+    }
+
+    function buildStopoverTooltipText(s, prefixLabel) {
+        const parts = [`${prefixLabel}: ${s.stopName || 'Unbekannt'}`];
+        const t = s.departureRealLocal || s.departurePlannedLocal || s.arrivalRealLocal || s.arrivalPlannedLocal;
+        if (t) parts.push(t);
+        const d = (s.segment === 'origin')
+            ? s.departureDelay
+            : (s.segment === 'destination' ? s.arrivalDelay : (s.arrivalDelay ?? s.departureDelay));
+        if (d !== null && d !== undefined && !Number.isNaN(Number(d))) {
+            const dn = Number(d);
+            parts.push(dn > 0 ? `(+${dn}')` : (dn < 0 ? `(${dn}')` : `(±0')`));
+        }
+        const plat = (s.segment === 'destination')
+            ? (s.arrivalPlatformReal || s.platform || s.arrivalPlatformPlanned)
+            : (s.departurePlatformReal || s.platform || s.arrivalPlatformReal || s.departurePlatformPlanned);
+        if (plat) parts.push(`Gl. ${plat}`);
+        if (s.cancelled) parts.push('AUSFALL');
+        return parts.join(' · ');
+    }
+
+    function renderStatusInspectorMap(statusId, journey, stopovers = []) {
         destroyStatusInspectorMap();
         const container = document.getElementById('statusInspectorMap');
         if (!container) return;
@@ -4903,7 +5265,35 @@
                 maxZoom: 19,
                 attribution: '&copy; OpenRailwayMap'
             });
-            L.control.layers({ 'OpenStreetMap': osm }, { 'OpenRailwayMap': orm }, { position: 'topright' }).addTo(map);
+
+            const safeStopovers = Array.isArray(stopovers) ? stopovers : [];
+            const originStop = safeStopovers.find(s => s.segment === 'origin') || null;
+            const destStop = safeStopovers.find(s => s.segment === 'destination') || null;
+            const betweenStops = safeStopovers.filter(s => s.segment === 'between' && isValidInspectorCoord(s.latitude, s.longitude));
+            const beforeAfterStops = safeStopovers.filter(s => (s.segment === 'before' || s.segment === 'after') && isValidInspectorCoord(s.latitude, s.longitude));
+
+            const overlays = { 'OpenRailwayMap': orm };
+            let vorNachLayer = null;
+            if (beforeAfterStops.length > 0) {
+                vorNachLayer = L.layerGroup();
+                beforeAfterStops.forEach(s => {
+                    const pt = [Number(s.latitude), Number(s.longitude)];
+                    const roleLbl = s.segment === 'before' ? 'Vorlauf' : 'Nachlauf';
+                    L.circleMarker(pt, {
+                        radius: 4.5,
+                        color: s.cancelled ? '#dc3545' : '#64748b',
+                        weight: 2,
+                        fillColor: s.cancelled ? '#fee2e2' : '#f8fafc',
+                        fillOpacity: 0.9
+                    })
+                    .bindTooltip(escapeHtml(buildStopoverTooltipText(s, roleLbl)), { direction: 'top' })
+                    .bindPopup(buildStopoverMapPopupHtml(s), { maxWidth: 280 })
+                    .addTo(vorNachLayer);
+                });
+                overlays[`Vor-/Nachlauf-Halte (${beforeAfterStops.length})`] = vorNachLayer;
+            }
+
+            L.control.layers({ 'OpenStreetMap': osm }, overlays, { position: 'topright' }).addTo(map);
 
             const fitTargetBounds = L.latLngBounds([]);
             let hasGeometryDrawn = false;
@@ -4925,44 +5315,107 @@
                 } catch (e) {}
             }
 
-            const hasOrigin = journey.originLat !== null && journey.originLat !== undefined && journey.originLon !== null && journey.originLon !== undefined;
-            const hasDest = journey.destLat !== null && journey.destLat !== undefined && journey.destLon !== null && journey.destLon !== undefined;
+            const oLat = isValidInspectorCoord(journey.originLat, journey.originLon)
+                ? Number(journey.originLat)
+                : (originStop && isValidInspectorCoord(originStop.latitude, originStop.longitude) ? Number(originStop.latitude) : null);
+            const oLon = isValidInspectorCoord(journey.originLat, journey.originLon)
+                ? Number(journey.originLon)
+                : (originStop && isValidInspectorCoord(originStop.latitude, originStop.longitude) ? Number(originStop.longitude) : null);
+            const dLat = isValidInspectorCoord(journey.destLat, journey.destLon)
+                ? Number(journey.destLat)
+                : (destStop && isValidInspectorCoord(destStop.latitude, destStop.longitude) ? Number(destStop.latitude) : null);
+            const dLon = isValidInspectorCoord(journey.destLat, journey.destLon)
+                ? Number(journey.destLon)
+                : (destStop && isValidInspectorCoord(destStop.latitude, destStop.longitude) ? Number(destStop.longitude) : null);
 
-            if (!hasGeometryDrawn && hasOrigin && hasDest) {
-                const oLatLng = [Number(journey.originLat), Number(journey.originLon)];
-                const dLatLng = [Number(journey.destLat), Number(journey.destLon)];
-                L.polyline([oLatLng, dLatLng], {
-                    color: routeColor,
-                    weight: 4,
-                    opacity: 0.85,
-                    dashArray: '6, 8'
-                }).addTo(map);
-                fitTargetBounds.extend(oLatLng);
-                fitTargetBounds.extend(dLatLng);
+            const hasOrigin = oLat !== null && oLon !== null;
+            const hasDest = dLat !== null && dLon !== null;
 
-                const badge = document.createElement('div');
-                badge.className = 'inspector-map-fallback-badge';
-                badge.textContent = 'Keine genaue Polyline verfügbar – zeige Luftlinie';
-                mapEl.appendChild(badge);
-            } else if (!hasGeometryDrawn) {
-                const badge = document.createElement('div');
-                badge.className = 'inspector-map-fallback-badge';
-                badge.textContent = 'Keine Streckenkoordinaten für diese Fahrt verfügbar';
-                mapEl.appendChild(badge);
+            if (!hasGeometryDrawn) {
+                const fallbackLinePts = [];
+                if (hasOrigin) fallbackLinePts.push([oLat, oLon]);
+                betweenStops.forEach(s => fallbackLinePts.push([Number(s.latitude), Number(s.longitude)]));
+                if (hasDest) fallbackLinePts.push([dLat, dLon]);
+
+                if (fallbackLinePts.length >= 2) {
+                    L.polyline(fallbackLinePts, {
+                        color: routeColor,
+                        weight: 4,
+                        opacity: 0.85,
+                        dashArray: '6, 8'
+                    }).addTo(map);
+                    fallbackLinePts.forEach(pt => fitTargetBounds.extend(pt));
+
+                    const badge = document.createElement('div');
+                    badge.className = 'inspector-map-fallback-badge';
+                    badge.textContent = betweenStops.length > 0
+                        ? 'Keine genaue Polyline verfügbar – zeige Verbindungsstrecke über Zwischenhalte'
+                        : 'Keine genaue Polyline verfügbar – zeige Luftlinie';
+                    mapEl.appendChild(badge);
+                } else {
+                    const badge = document.createElement('div');
+                    badge.className = 'inspector-map-fallback-badge';
+                    badge.textContent = 'Keine Streckenkoordinaten für diese Fahrt verfügbar';
+                    mapEl.appendChild(badge);
+                }
             }
 
+            // Zwischenhaltestellen der Wegstrecke einzeichnen (vor Start/Ziel, damit Start/Ziel oben liegen)
+            betweenStops.forEach((s, idx) => {
+                const pt = [Number(s.latitude), Number(s.longitude)];
+                L.circleMarker(pt, {
+                    radius: 5.5,
+                    color: s.cancelled ? '#dc3545' : routeColor,
+                    weight: 2.5,
+                    fillColor: s.cancelled ? '#fee2e2' : '#ffffff',
+                    fillOpacity: 0.96
+                })
+                .bindTooltip(escapeHtml(buildStopoverTooltipText(s, `Zwischenhalt ${idx + 1}/${betweenStops.length}`)), { direction: 'top' })
+                .bindPopup(buildStopoverMapPopupHtml(s, { betweenPos: idx + 1, betweenTotal: betweenStops.length }), { maxWidth: 280 })
+                .addTo(map);
+                fitTargetBounds.extend(pt);
+            });
+
             if (hasOrigin) {
-                const oPt = [Number(journey.originLat), Number(journey.originLon)];
+                const oPt = [oLat, oLon];
+                const oPopupData = originStop || {
+                    stopName: journey.originName || 'Unbekannt',
+                    segment: 'origin',
+                    stopIndex: journey.originStopIndex,
+                    departurePlanned: journey.departurePlanned,
+                    departureReal: journey.departureFinal || journey.departureFromRealtime,
+                    departureDelay: journey.departureDelay,
+                    departurePlatformPlanned: journey.originPlatformPlanned,
+                    departurePlatformReal: journey.originPlatformReal,
+                    cancelled: journey.originCancelled
+                };
                 L.circleMarker(oPt, {
-                    radius: 7, color: '#ffffff', weight: 2, fillColor: '#28a745', fillOpacity: 1
-                }).bindTooltip(`Start: ${escapeHtml(journey.originName || 'Unbekannt')}`, { direction: 'top' }).addTo(map);
+                    radius: 7.5, color: '#ffffff', weight: 2, fillColor: '#28a745', fillOpacity: 1
+                })
+                .bindTooltip(escapeHtml(buildStopoverTooltipText(oPopupData, 'Start')), { direction: 'top' })
+                .bindPopup(buildStopoverMapPopupHtml(oPopupData), { maxWidth: 280 })
+                .addTo(map);
                 fitTargetBounds.extend(oPt);
             }
             if (hasDest) {
-                const dPt = [Number(journey.destLat), Number(journey.destLon)];
+                const dPt = [dLat, dLon];
+                const dPopupData = destStop || {
+                    stopName: journey.destName || 'Unbekannt',
+                    segment: 'destination',
+                    stopIndex: journey.destinationStopIndex,
+                    arrivalPlanned: journey.arrivalPlanned,
+                    arrivalReal: journey.arrivalFinal || journey.arrivalFromRealtime,
+                    arrivalDelay: journey.arrivalDelay,
+                    arrivalPlatformPlanned: journey.destinationPlatformPlanned,
+                    arrivalPlatformReal: journey.destinationPlatformReal,
+                    cancelled: journey.destinationCancelled
+                };
                 L.circleMarker(dPt, {
-                    radius: 7, color: '#ffffff', weight: 2, fillColor: '#dc3545', fillOpacity: 1
-                }).bindTooltip(`Ziel: ${escapeHtml(journey.destName || 'Unbekannt')}`, { direction: 'top' }).addTo(map);
+                    radius: 7.5, color: '#ffffff', weight: 2, fillColor: '#dc3545', fillOpacity: 1
+                })
+                .bindTooltip(escapeHtml(buildStopoverTooltipText(dPopupData, 'Ziel')), { direction: 'top' })
+                .bindPopup(buildStopoverMapPopupHtml(dPopupData), { maxWidth: 280 })
+                .addTo(map);
                 fitTargetBounds.extend(dPt);
             }
 
@@ -5184,7 +5637,7 @@
                     <strong>🚏 Strecke:</strong> ${escapeHtml(j.originName)} ➔ ${escapeHtml(j.destName)}<br>
                     <strong>💬 Statustext:</strong> ${escapeHtml(j.body || '(Kein Text)')}
                 </div>
-                <div id="statusInspectorMap" style="height: 260px; width: 100%; border-radius: 8px; border: 1px solid #cbd5e1; margin-bottom: 15px; position: relative; overflow: hidden; background: #eef2f6;"></div>
+                <div id="statusInspectorMap" style="height: 300px; width: 100%; border-radius: 8px; border: 1px solid #cbd5e1; margin-bottom: 15px; position: relative; overflow: hidden; background: #eef2f6;"></div>
                 ${buildStopoversInspectorHtml(stopoversList, stopsList)}
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
                     <a href="https://traewelling.de/status/${statusId}" target="_blank" class="btn btn-sm btn-outline">🔗 Auf Träwelling öffnen</a>
@@ -5196,7 +5649,7 @@
                 </div>
             `;
 
-            renderStatusInspectorMap(statusId, j);
+            renderStatusInspectorMap(statusId, j, stopoversList);
         });
     }
 

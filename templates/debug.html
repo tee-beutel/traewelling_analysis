@@ -46,6 +46,7 @@
     </style>
 </head>
 <body>
+    {% include 'sync_card_renderer.html' %}
     <div class="container">
         <h1>🛠️ Erweiterter Datenbank Debugger</h1>
         <p>Hier kannst du fehlerhafte API-Einträge bereinigen. Punkte 1 &amp; 2 können komplett im Schwung repariert werden, während 3 bis 9 detailliert geprüft werden können.</p>
@@ -557,64 +558,58 @@ document.getElementById('reloadStatusForm').addEventListener('submit', function(
                 .replace(/'/g, "&#039;");
         }
 
+        const CURRENT_ADMIN_USER = {{ session.get('username', '')|tojson }};
+
         function renderQueue(tasks) {
             const listEl = document.getElementById("queue-list");
             const badgeEl = document.getElementById("queue-count-badge");
             if (!listEl) return;
 
-            const activeTasks = tasks.filter(t => t.status === "running" || t.status === "waiting");
+            const safeTasks = Array.isArray(tasks) ? tasks : [];
+            const activeTasks = safeTasks.filter(t => t.status === "running" || t.status === "waiting");
             if (badgeEl) {
                 badgeEl.textContent = activeTasks.length + " aktiv / wartend";
                 badgeEl.style.backgroundColor = activeTasks.length > 0 ? "#ffc107" : "#e0e0e0";
                 badgeEl.style.color = activeTasks.length > 0 ? "#000" : "#555";
             }
 
-            if (!tasks || tasks.length === 0) {
+            if (safeTasks.length === 0) {
                 listEl.innerHTML = "<p style='color: #888; margin: 5px 0; font-size: 13px;'>Aktuell keine Prozesse vorhanden.</p>";
                 return;
             }
 
+            // Merke aktuell geöffnete <details> Karten, damit 1.5s-Polling sie nicht zuklappt
+            const openTaskIds = new Set();
+            listEl.querySelectorAll('details.sync-finished-card[open]').forEach(el => {
+                if (el.dataset.taskId) openTaskIds.add(el.dataset.taskId);
+            });
+
             let html = "";
-            tasks.forEach(t => {
-                let statusBadge = "";
-                if (t.status === "running") {
-                    statusBadge = "<span style='background: #004488; color: white; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold;'>⚡ In Bearbeitung</span>";
-                } else if (t.status === "waiting") {
-                    statusBadge = `<span style='background: #ff9800; color: white; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold;'>⏳ Warteschlange (Platz ${t.queue_pos || 1})</span>`;
-                } else if (t.status === "completed") {
-                    statusBadge = "<span style='background: #3cb44b; color: white; padding: 3px 8px; border-radius: 4px; font-size: 11px;'>✅ Fertig</span>";
-                } else if (t.status === "stopped") {
-                    statusBadge = "<span style='background: #757575; color: white; padding: 3px 8px; border-radius: 4px; font-size: 11px;'>🛑 Abgebrochen</span>";
-                } else {
-                    statusBadge = "<span style='background: #e63900; color: white; padding: 3px 8px; border-radius: 4px; font-size: 11px;'>❌ Fehler</span>";
+            safeTasks.forEach(t => {
+                const isFinished = (t.status === "completed" || t.status === "stopped" || t.status === "error");
+                if (window.SyncCardUI) {
+                    html += window.SyncCardUI.renderTaskCard(t, {
+                        mode: "debug",
+                        showStopButton: !isFinished,
+                        onStopFnName: "stopQueueTask",
+                        collapsibleFinished: isFinished,
+                        showFiles: true,
+                        showLatestLog: true,
+                        currentUser: CURRENT_ADMIN_USER,
+                        allowDebugFiles: true
+                    });
                 }
-
-                let canStop = (t.status === "running" || t.status === "waiting");
-                let stopBtn = canStop ? `<button class="btn" style="background-color: #dc3545; padding: 4px 10px; font-size: 12px; margin-left: 10px;" onclick="stopQueueTask('${t.task_id}')">🛑 Anfrage abbrechen</button>` : "";
-
-                let targetStr = t.target_users && t.target_users.length ? `[${t.target_users.join(", ")}]` : "";
-
-                html += `
-                <div style="border: 1px solid #e0e0e0; background: #fafafa; border-radius: 6px; padding: 10px 14px; font-size: 13px;">
-                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-                        <div style="display: flex; align-items: center; gap: 8px;">
-                            <strong>👤 ${escapeHtml(t.creator)}</strong>
-                            <span style="background: #eef5fa; color: #004488; font-weight: bold; padding: 2px 6px; border-radius: 4px; font-size: 12px;">${escapeHtml(t.type)}</span>
-                            <small style="color: #666;">${escapeHtml(targetStr)}</small>
-                            <span style="color: #888; font-size: 11px;">(${escapeHtml(t.created_at)})</span>
-                        </div>
-                        <div style="display: flex; align-items: center;">
-                            ${statusBadge}
-                            ${stopBtn}
-                        </div>
-                    </div>
-                    <div style="margin-top: 6px; font-family: monospace; font-size: 12px; color: #333; background: #fff; padding: 6px 10px; border-radius: 4px; border: 1px solid #eee; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(t.latest_log)}">
-                        ${escapeHtml(t.latest_log || "Initialisiere Prozess...")}
-                    </div>
-                </div>`;
             });
 
             listEl.innerHTML = html;
+
+            if (openTaskIds.size > 0) {
+                listEl.querySelectorAll('details.sync-finished-card').forEach(el => {
+                    if (el.dataset.taskId && openTaskIds.has(el.dataset.taskId)) {
+                        el.setAttribute('open', 'open');
+                    }
+                });
+            }
         }
 
         function fetchQueue() {

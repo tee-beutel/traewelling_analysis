@@ -19,8 +19,9 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import requests
+import bisect
 from time import sleep, time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import Counter, defaultdict
 from timezonefinder import TimezoneFinder
 import reverse_geocoder as rgeo
@@ -1278,13 +1279,21 @@ def get_shared_visibility_query(table_prefix: str = "") -> str:
 
 
 def already_downloaded_in_db(conn: sqlite3.Connection, username: str, max_verified_status_id: int | None = None) -> pd.DataFrame:
+    cols = (
+        "statusId, tripId, body, visibility, "
+        "departurePlanned, departureFromRealtime, departureManual, departureFinal, "
+        "arrivalPlanned, arrivalFromRealtime, arrivalManual, arrivalFinal, "
+        "originPlatformPlanned, originPlatformReal, "
+        "destinationPlatformPlanned, destinationPlatformReal, "
+        "originCancelled, destinationCancelled"
+    )
     if max_verified_status_id is not None:
         return pd.read_sql(
-            'SELECT statusId FROM journeys WHERE username = ? AND statusId <= ?',
+            f'SELECT {cols} FROM journeys WHERE username = ? AND statusId <= ?',
             conn,
             params=(username, max_verified_status_id)
         )
-    return pd.read_sql('SELECT statusId FROM journeys WHERE username = ?', conn, params=(username,))
+    return pd.read_sql(f'SELECT {cols} FROM journeys WHERE username = ?', conn, params=(username,))
 
 
 # ==========================================
@@ -1294,7 +1303,8 @@ def already_downloaded_in_db(conn: sqlite3.Connection, username: str, max_verifi
 DEFAULT_TELEMETRY = {
     'sec_per_stop': 0.45,
     'sec_per_inter_batch': 0.65,
-    'sec_per_ride_calc': 0.008
+    'sec_per_ride_calc': 0.008,
+    'sec_per_polyline_batch': 0.75
 }
 
 
@@ -1366,11 +1376,19 @@ def get_users_sync_overview(conn: sqlite3.Connection, creator: str, is_admin: bo
         sorted_friends = sorted(list(all_friends), key=lambda s: s.lower())
         all_users = [creator] + sorted_friends
 
-        # 3. Frage für alle diese User aus journeys das Ankunftsdatum des jeweils letzten gespeicherten Status ab
+        # 3. Frage für alle diese User aus journeys das Ankunftsdatum des jeweils letzten gespeicherten Status (bis jetzt) ab
         vis_clause = get_shared_visibility_query()
         query = f"""
         SELECT username,
-               MAX(COALESCE(arrivalFinal, arrivalPlanned, departureFinal, departurePlanned)) AS last_arrival,
+               MAX(CASE
+                       WHEN datetime(COALESCE(arrivalFinal, arrivalPlanned, departureFinal, departurePlanned)) <= datetime('now')
+                       THEN datetime(COALESCE(arrivalFinal, arrivalPlanned, departureFinal, departurePlanned)) || 'Z'
+                       ELSE NULL
+                   END) AS last_arrival,
+               SUM(CASE
+                       WHEN datetime(COALESCE(departureFinal, departurePlanned, arrivalFinal, arrivalPlanned)) > datetime('now')
+                       THEN 1 ELSE 0
+                   END) AS future_trip_count,
                COUNT(statusId) AS trip_count
         FROM journeys
         WHERE 1=1 {vis_clause}
@@ -1378,33 +1396,42 @@ def get_users_sync_overview(conn: sqlite3.Connection, creator: str, is_admin: bo
         """
         cursor.execute(query)
         user_stats = {}
-        for uname, last_arr, count in cursor.fetchall():
+        for uname, last_arr, future_cnt, count in cursor.fetchall():
             user_stats[uname] = {
                 'last_arrival': last_arr,
-                'trip_count': count or 0
+                'future_trip_count': int(future_cnt or 0),
+                'trip_count': int(count or 0)
             }
 
         # 4. & 5. Formatiere Ergebnisliste mit creator an 1. Stelle
         result = []
         for u in all_users:
-            stats = user_stats.get(u, {'last_arrival': None, 'trip_count': 0})
+            stats = user_stats.get(u, {'last_arrival': None, 'future_trip_count': 0, 'trip_count': 0})
             last_arr_raw = stats['last_arrival']
             german_date = None
             if last_arr_raw:
                 try:
-                    date_str = str(last_arr_raw).split('T')[0]
-                    parts = date_str.split('-')
-                    if len(parts) == 3:
-                        german_date = f"{parts[2]}.{parts[1]}.{parts[0]}"
+                    dt_utc = _parse_api_utc_dt(str(last_arr_raw))
+                    if dt_utc is not None:
+                        german_date = dt_utc.astimezone(ZoneInfo('Europe/Berlin')).strftime('%d.%m.%Y')
                 except Exception:
                     german_date = None
+                if not german_date:
+                    try:
+                        date_str = str(last_arr_raw).replace(' ', 'T').split('T')[0]
+                        parts = date_str.split('-')
+                        if len(parts) == 3:
+                            german_date = f"{parts[2]}.{parts[1]}.{parts[0]}"
+                    except Exception:
+                        german_date = None
 
             result.append({
                 'username': u,
                 'is_self': (u == creator),
                 'last_arrival_date': german_date,
                 'last_arrival_iso': last_arr_raw,
-                'trip_count': stats['trip_count']
+                'trip_count': stats['trip_count'],
+                'future_trip_count': stats['future_trip_count']
             })
 
         return result
@@ -1414,23 +1441,128 @@ def get_users_sync_overview(conn: sqlite3.Connection, creator: str, is_admin: bo
 # DATENBESCHAFFUNG MIT HOCHZÄHLERN & COUNTDOWNS
 # ==========================================
 
+def _parse_api_utc_dt(iso_str) -> datetime | None:
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str.strip().replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _norm_snapshot_str(val) -> str:
+    if val is None:
+        return ''
+    try:
+        if pd.isna(val):
+            return ''
+    except Exception:
+        pass
+    return str(val)
+
+
+def _norm_snapshot_ts(val) -> str:
+    s = _norm_snapshot_str(val).strip()
+    if not s:
+        return ''
+    dt = _parse_api_utc_dt(s)
+    return dt.isoformat() if dt is not None else s
+
+
+def _has_status_snapshot_changed(item: dict, snap: dict) -> bool:
+    checkin = item.get('checkin') or {}
+    origin = checkin.get('origin') or {}
+    destination = checkin.get('destination') or {}
+
+    new_trip = checkin.get('trip')
+    old_trip_raw = snap.get('tripId')
+    try:
+        old_trip = None if (old_trip_raw is None or pd.isna(old_trip_raw)) else int(old_trip_raw)
+    except (ValueError, TypeError):
+        old_trip = None
+    try:
+        new_trip_int = None if new_trip is None else int(new_trip)
+    except (ValueError, TypeError):
+        new_trip_int = None
+    if new_trip_int != old_trip:
+        return True
+
+    if (item.get('body') or '').replace('\n', ' ') != _norm_snapshot_str(snap.get('body')):
+        return True
+    if _norm_snapshot_str(item.get('visibility')) != _norm_snapshot_str(snap.get('visibility')):
+        return True
+
+    if _norm_snapshot_ts(origin.get('departurePlanned')) != _norm_snapshot_ts(snap.get('departurePlanned')):
+        return True
+    if _norm_snapshot_ts(origin.get('departureReal')) != _norm_snapshot_ts(snap.get('departureFromRealtime')):
+        return True
+    if _norm_snapshot_ts(checkin.get('manualDeparture')) != _norm_snapshot_ts(snap.get('departureManual')):
+        return True
+    if _norm_snapshot_ts(destination.get('arrivalPlanned')) != _norm_snapshot_ts(snap.get('arrivalPlanned')):
+        return True
+    if _norm_snapshot_ts(destination.get('arrivalReal')) != _norm_snapshot_ts(snap.get('arrivalFromRealtime')):
+        return True
+    if _norm_snapshot_ts(checkin.get('manualArrival')) != _norm_snapshot_ts(snap.get('arrivalManual')):
+        return True
+
+    orig_plat_plan = origin.get('departurePlatformPlanned') or origin.get('arrivalPlatformPlanned')
+    orig_plat_real = origin.get('departurePlatformReal') or origin.get('platform') or origin.get('arrivalPlatformReal')
+    dest_plat_plan = destination.get('arrivalPlatformPlanned') or destination.get('departurePlatformPlanned')
+    dest_plat_real = destination.get('arrivalPlatformReal') or destination.get('platform') or destination.get('departurePlatformReal')
+
+    if _norm_snapshot_str(orig_plat_plan) != _norm_snapshot_str(snap.get('originPlatformPlanned')):
+        return True
+    if _norm_snapshot_str(orig_plat_real) != _norm_snapshot_str(snap.get('originPlatformReal')):
+        return True
+    if _norm_snapshot_str(dest_plat_plan) != _norm_snapshot_str(snap.get('destinationPlatformPlanned')):
+        return True
+    if _norm_snapshot_str(dest_plat_real) != _norm_snapshot_str(snap.get('destinationPlatformReal')):
+        return True
+
+    orig_canc = 1 if origin.get('cancelled') else 0
+    dest_canc = 1 if destination.get('cancelled') else 0
+    try:
+        old_oc = 1 if (snap.get('originCancelled') and not pd.isna(snap.get('originCancelled'))) else 0
+    except Exception:
+        old_oc = 0
+    try:
+        old_dc = 1 if (snap.get('destinationCancelled') and not pd.isna(snap.get('destinationCancelled'))) else 0
+    except Exception:
+        old_dc = 0
+    if orig_canc != old_oc or dest_canc != old_dc:
+        return True
+
+    return False
+
+
 def fetch_statuses_from_user(api_token, username, already_downloaded: pd.DataFrame | None = None,
                              log_callback=None, progress_callback=None,
                              on_statuses_callback=None) -> list:
+    known_snapshots = {}
     if already_downloaded is None or 'statusId' not in already_downloaded.columns:
         already_ids = set()
     else:
         already_ids = set(already_downloaded['statusId'])
+        if len(already_downloaded.columns) > 1:
+            for row_dict in already_downloaded.to_dict(orient='records'):
+                sid_val = row_dict.get('statusId')
+                if sid_val is not None:
+                    known_snapshots[sid_val] = row_dict
 
     current_user_data = []
+    seen_collected_ids = set()
     number = 1
     rem_val = 60
     url = f'https://traewelling.de/api/v1/user/{username}/statuses'
-    
+    now_utc = datetime.now(timezone.utc)
+
     msg = f"[API] Hole Statusse für {username}..."
     print(msg)
     safe_log(log_callback, msg)
-    
+
     while url is not None:
         try:
             travel_response, api_token = traewelling_api_get(url, api_token, username=username)
@@ -1450,12 +1582,54 @@ def fetch_statuses_from_user(api_token, username, already_downloaded: pd.DataFra
                 travel_data = []
             url = travel_json.get('links', {}).get('next')
 
-            current_user_data.extend(travel_data)
-            current_ids = [data.get('id', None) for data in travel_data if isinstance(data, dict)]
+            if not travel_data:
+                url = None
 
-            if on_statuses_callback and travel_data:
+            past_ids_on_page = set()
+            items_for_snippets = []
+
+            for item in travel_data:
+                if not isinstance(item, dict):
+                    continue
+                sid = item.get('id', None)
+                checkin = item.get('checkin') or {}
+                origin = checkin.get('origin') or {}
+                destination = checkin.get('destination') or {}
+                dep_str = (
+                    checkin.get('manualDeparture')
+                    or origin.get('departureReal')
+                    or origin.get('departurePlanned')
+                    or item.get('createdAt')
+                )
+                dep_dt = _parse_api_utc_dt(dep_str)
+                is_future = bool(dep_dt is not None and dep_dt > now_utc)
+
+                if not is_future and sid is not None:
+                    past_ids_on_page.add(sid)
+
+                if sid is None or sid not in already_ids:
+                    if sid is None or sid not in seen_collected_ids:
+                        if sid is not None:
+                            seen_collected_ids.add(sid)
+                        current_user_data.append(item)
+                        items_for_snippets.append(item)
+                else:
+                    snap = known_snapshots.get(sid)
+                    if snap is not None and sid not in seen_collected_ids:
+                        arr_dt = _parse_api_utc_dt(
+                            checkin.get('manualArrival')
+                            or destination.get('arrivalReal')
+                            or destination.get('arrivalPlanned')
+                        ) or _parse_api_utc_dt(snap.get('arrivalFinal') or snap.get('arrivalPlanned'))
+                        is_future_or_recent = is_future or (arr_dt is not None and arr_dt > (now_utc - timedelta(hours=2)))
+                        if is_future_or_recent and _has_status_snapshot_changed(item, snap):
+                            seen_collected_ids.add(sid)
+                            current_user_data.append(item)
+                            items_for_snippets.append(item)
+
+            if on_statuses_callback and items_for_snippets:
                 snippets = []
-                for data in travel_data:
+                for data in items_for_snippets:
                     if not isinstance(data, dict):
                         continue
                     body = (data.get('body') or '').strip()
@@ -1499,7 +1673,9 @@ def fetch_statuses_from_user(api_token, username, already_downloaded: pd.DataFra
                     except Exception as cb_err:
                         print(f"[WARN] on_statuses_callback Fehler: {cb_err}")
 
-            if set(current_ids) & already_ids:
+            # Erst abbrechen, wenn wir auf der Seite Vergangenheits-Fahrten erreicht haben
+            # und alle diese Vergangenheits-Fahrten bereits in der Datenbank bekannt sind.
+            if past_ids_on_page and past_ids_on_page.issubset(already_ids):
                 url = None
 
             counter_msg = f'   📥 Statusse werden geladen: Seite {number} (Bisher {len(current_user_data)} geladen, Limit: {get_remaining()})'
@@ -2234,11 +2410,15 @@ def refresh_recent_trip_stopovers(conn: sqlite3.Connection | None = None, window
                GROUP BY tripId
                HAVING MAX(datetime(COALESCE(arrivalReal, arrivalPlanned, departureReal, departurePlanned)))
                       >= datetime('now', ?)
+                  AND MIN(datetime(COALESCE(departureReal, departurePlanned, arrivalReal, arrivalPlanned)))
+                      <= datetime('now', '+2 hours')
                UNION
                SELECT DISTINCT tripId FROM journeys
                WHERE tripId IS NOT NULL
                  AND datetime(COALESCE(arrivalFinal, arrivalPlanned, departureFinal, departurePlanned))
-                     >= datetime('now', ?)''',
+                     >= datetime('now', ?)
+                 AND datetime(COALESCE(departureFinal, departurePlanned, arrivalFinal, arrivalPlanned))
+                     <= datetime('now', '+2 hours')''',
             (window_param, window_param)
         )
         seen = set()
@@ -2510,40 +2690,59 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
         'taxi': 'Taxi', 'tram': 'Tram', 'plane': 'Igitt ein Flugzeug'
     }
 
-    prev_dest_lat, prev_dest_lon = None, None
-    if user_data:
-        username_query = user_data[0]['user']['username']
-        oldest_item = user_data[-1]
-        oldest_checkin = oldest_item.get('checkin', {})
-        oldest_origin = oldest_checkin.get('origin', {})
-        oldest_dep = (
-            oldest_checkin.get('manualDeparture')
-            or oldest_origin.get('departureReal')
-            or oldest_origin.get('departurePlanned')
-            or oldest_item.get('createdAt')
+    def _item_dep_sort_key(d: dict) -> tuple:
+        ch = d.get('checkin') or {}
+        org = ch.get('origin') or {}
+        dep_s = ch.get('manualDeparture') or org.get('departureReal') or org.get('departurePlanned') or d.get('createdAt')
+        dt = _parse_api_utc_dt(dep_s) or datetime.min.replace(tzinfo=timezone.utc)
+        try:
+            sid_i = int(d.get('id') or 0)
+        except (ValueError, TypeError):
+            sid_i = 0
+        return (dt, sid_i)
+
+    stop_coords_cache = {}
+    def _get_stop_coords(stop_id_val):
+        if not stop_id_val:
+            return None, None
+        if stop_id_val in stop_coords_cache:
+            return stop_coords_cache[stop_id_val]
+        cursor.execute("SELECT latitude, longitude FROM stops WHERE id = ?", (stop_id_val,))
+        r = cursor.fetchone()
+        coords = (r[0], r[1]) if (r and r[0] is not None and r[1] is not None) else (None, None)
+        stop_coords_cache[stop_id_val] = coords
+        return coords
+
+    sorted_user_data = sorted(user_data, key=_item_dep_sort_key) if user_data else []
+    batch_status_ids = {d.get('id') for d in sorted_user_data if d.get('id') is not None}
+
+    existing_rides = []
+    existing_keys = []
+    if sorted_user_data:
+        username_query = sorted_user_data[0]['user']['username']
+        cursor.execute(
+            """SELECT statusId, originId, destinationId,
+                      COALESCE(departureFinal, departurePlanned, createdAt) AS dep_ts
+               FROM journeys WHERE username = ?""",
+            (username_query,)
         )
-        if oldest_dep:
-            cursor.execute(
-                "SELECT destinationId FROM journeys WHERE username=? AND COALESCE(departureFinal, departurePlanned, createdAt) < ? ORDER BY COALESCE(departureFinal, departurePlanned, createdAt) DESC LIMIT 1",
-                (username_query, oldest_dep)
-            )
-        else:
-            cursor.execute(
-                "SELECT destinationId FROM journeys WHERE username=? ORDER BY departureFinal DESC LIMIT 1",
-                (username_query,)
-            )
-        row = cursor.fetchone()
-        if row:
-            cursor.execute("SELECT latitude, longitude FROM stops WHERE id=?", (row[0],))
-            lat_lon_row = cursor.fetchone()
-            if lat_lon_row:
-                prev_dest_lat, prev_dest_lon = lat_lon_row
+        for ex_sid, ex_orig, ex_dest, ex_dep_ts in cursor.fetchall():
+            if ex_sid in batch_status_ids:
+                continue
+            ex_dt = _parse_api_utc_dt(ex_dep_ts) or datetime.min.replace(tzinfo=timezone.utc)
+            try:
+                ex_sid_i = int(ex_sid or 0)
+            except (ValueError, TypeError):
+                ex_sid_i = 0
+            existing_rides.append(((ex_dt, ex_sid_i), ex_sid, ex_orig, ex_dest))
+        existing_rides.sort(key=lambda x: x[0])
+        existing_keys = [x[0] for x in existing_rides]
 
     # Sicherheits-Check: Falls ausnahmsweise noch unbekannte Haltestellen fehlen
     all_stop_ids = set()
     missing_stops_dict = {}
     embedded_stations = {}
-    for d in user_data:
+    for d in sorted_user_data:
         t = d.get('checkin', {})
         for side in ('origin', 'destination'):
             side_obj = t.get(side) or {}
@@ -2582,10 +2781,12 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
         get_or_fetch_stop_info(conn, api_token, s_id, missing_stops_dict.get(s_id))
 
     trip_stopovers_cache = {}
-    total_rides = len(user_data)
+    total_rides = len(sorted_user_data)
     current_ride = 0
+    prev_batch_entry = None
+    inserted_timeline_entries = []
 
-    for data in reversed(user_data):
+    for data in sorted_user_data:
         current_ride += 1
         if progress_callback:
             progress_callback(current_ride, total_rides)
@@ -2657,9 +2858,19 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
                                                                                                               'name'))
 
         dist_straight_line = calculate_haversine(origin_lat, origin_lon, destination_lat, destination_lon)
+        curr_sort_key = _item_dep_sort_key(data)
+        prev_dest_lat, prev_dest_lon = None, None
+        db_prev_idx = bisect.bisect_left(existing_keys, curr_sort_key) - 1
+        db_prev_entry = existing_rides[db_prev_idx] if db_prev_idx >= 0 else None
+        if db_prev_entry is not None and (prev_batch_entry is None or db_prev_entry[0] > prev_batch_entry[0]):
+            prev_dest_lat, prev_dest_lon = _get_stop_coords(db_prev_entry[3])
+        elif prev_batch_entry is not None:
+            prev_dest_lat, prev_dest_lon = prev_batch_entry[1], prev_batch_entry[2]
+
         dist_to_prev = calculate_haversine(prev_dest_lat, prev_dest_lon, origin_lat,
-                                           origin_lon) if prev_dest_lat is not None else 0
-        prev_dest_lat, prev_dest_lon = destination_lat, destination_lon
+                                           origin_lon) if (prev_dest_lat is not None and origin_lat is not None) else 0
+        prev_batch_entry = (curr_sort_key, destination_lat, destination_lon)
+        inserted_timeline_entries.append((curr_sort_key, status_id, origin_id, destination_id, destination_lat, destination_lon))
 
         departure_planned = origin.get('departurePlanned', None)
         departure_from_realtime = origin.get('departureReal', None)
@@ -2806,37 +3017,31 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
              vehicle_number, wagon_class, price, travel_class, ticket, passenger_rights, role, seat, social_status,
              train_utilization, wagon, tags, event, inter_stops, inter_stops_number))
 
-    # Folgefahrt nach der Schleife aktualisieren (falls durch eingefügte Fahrten eine neue direkte Vorfahrt entstanden ist)
-    if user_data and prev_dest_lat is not None:
-        newest_item = user_data[0]
-        newest_checkin = newest_item.get('checkin', {})
-        newest_origin = newest_checkin.get('origin', {})
-        newest_dep = (
-            newest_checkin.get('manualDeparture')
-            or newest_origin.get('departureReal')
-            or newest_origin.get('departurePlanned')
-            or newest_item.get('createdAt')
-        )
-        username_query = user_data[0]['user']['username']
-        if newest_dep:
-            cursor.execute(
-                """SELECT statusId, originId FROM journeys
-                   WHERE username = ? AND COALESCE(departureFinal, departurePlanned, createdAt) > ?
-                   ORDER BY COALESCE(departureFinal, departurePlanned, createdAt) ASC LIMIT 1""",
-                (username_query, newest_dep)
-            )
-            next_row = cursor.fetchone()
-            if next_row:
-                next_status_id, next_origin_id = next_row[0], next_row[1]
-                cursor.execute("SELECT latitude, longitude FROM stops WHERE id = ?", (next_origin_id,))
-                n_lat_lon = cursor.fetchone()
-                if n_lat_lon and n_lat_lon[0] and n_lat_lon[1]:
-                    new_dist_to_prev = calculate_haversine(prev_dest_lat, prev_dest_lon, n_lat_lon[0], n_lat_lon[1])
-                    cursor.execute("UPDATE journeys SET distanceToPrevJourney = ? WHERE statusId = ?",
-                                   (new_dist_to_prev, next_status_id))
+    # Folgefahrten nach der Schleife aktualisieren (falls durch eingefügte Fahrten neue direkte Vorfahrten entstanden sind)
+    if inserted_timeline_entries and existing_rides:
+        combined_timeline = []
+        for ex_key, ex_sid, ex_orig, ex_dest in existing_rides:
+            combined_timeline.append((ex_key, False, ex_sid, ex_orig, None, None))
+        for ins_key, ins_sid, ins_orig, ins_dest, ins_d_lat, ins_d_lon in inserted_timeline_entries:
+            combined_timeline.append((ins_key, True, ins_sid, ins_orig, ins_d_lat, ins_d_lon))
+        combined_timeline.sort(key=lambda x: x[0])
+
+        for i in range(1, len(combined_timeline)):
+            prev_item = combined_timeline[i - 1]
+            curr_item = combined_timeline[i]
+            if prev_item[1] and not curr_item[1]:
+                p_lat, p_lon = prev_item[4], prev_item[5]
+                if p_lat is not None and p_lon is not None:
+                    c_lat, c_lon = _get_stop_coords(curr_item[3])
+                    if c_lat is not None and c_lon is not None:
+                        new_dist_to_prev = calculate_haversine(p_lat, p_lon, c_lat, c_lon)
+                        cursor.execute(
+                            "UPDATE journeys SET distanceToPrevJourney = ? WHERE statusId = ?",
+                            (new_dist_to_prev, curr_item[2])
+                        )
 
     conn.commit()
-    if user_data:
+    if sorted_user_data:
         safe_log(log_callback, f"   ✅ Alle {total_rides} Fahrten berechnet und gespeichert.")
 
 
@@ -2886,6 +3091,7 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                 rem_val = 60
             progress_callback({
                 'step_index': step_index,
+                'step_count': 3,
                 'step_name': step_name,
                 'step_current': step_current,
                 'step_total': step_total,
@@ -2905,9 +3111,8 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
         print(msg)
         safe_log(log_callback, msg)
         report_progress(1, 'Statusse sammeln', 0, 0, "Update übersprungen")
-        report_progress(2, 'Haltestellen herunterladen', 0, 0, "Update übersprungen")
-        report_progress(3, 'Zwischenhaltestellen laden', 0, 0, "Update übersprungen")
-        report_progress(4, 'Fahrten berechnen', 0, 0, "Update übersprungen")
+        report_progress(2, 'Zwischenhalte laden', 0, 0, "Update übersprungen")
+        report_progress(3, 'Fahrten berechnen', 0, 0, "Update übersprungen")
         return conn
 
     downloaded_frame = pd.DataFrame() if (reload_all or max_verified_id == 0) else already_downloaded_in_db(conn, username, max_verified_status_id=max_verified_id)
@@ -2926,9 +3131,8 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
         msg = f"[INFO] Keine neuen Fahrten für {username} gefunden. System ist up-to-date."
         print(msg)
         safe_log(log_callback, msg)
-        report_progress(2, 'Haltestellen herunterladen', 0, 0, "Keine neuen Haltestellen nötig (up-to-date)")
-        report_progress(3, 'Zwischenhaltestellen laden', 0, 0, "Keine neuen Zwischenhalte nötig (up-to-date)")
-        report_progress(4, 'Fahrten berechnen', 0, 0, "Alle Fahrten aktuell (up-to-date)")
+        report_progress(2, 'Zwischenhalte laden', 0, 0, "Keine neuen Zwischenhalte nötig (up-to-date)")
+        report_progress(3, 'Fahrten berechnen', 0, 0, "Alle Fahrten aktuell (up-to-date)")
     else:
         # Historische Telemetrie für ETA laden
         telemetry_metrics, telemetry_samples = get_telemetry_metrics(conn)
@@ -2936,7 +3140,7 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
         hist_sec_per_inter_batch = telemetry_metrics.get('sec_per_inter_batch', 0.65)
         hist_sec_per_ride_calc = telemetry_metrics.get('sec_per_ride_calc', 0.008)
 
-        # Mengengerüste für Schritte 2, 3 und 4 ermitteln
+        # Mengengerüste ermitteln
         all_stop_ids = set()
         missing_stops_dict = {}
         embedded_stations = {}
@@ -2987,7 +3191,7 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
         total_inter_batches = math.ceil(total_inter_trips / 50.0)
         total_rides = len(user_statuses)
 
-        # ETA-Berechnungsfunktion (gemäß Abschnitt 5.2)
+        # ETA-Berechnungsfunktion (3 Schritte: 1=Statusse, 2=Zwischenhalte, 3=Fahrten berechnen)
         def compute_eta(step_idx, current_done, step_active_time, waiting_sleep_sec=0):
             rem_int = 60
             try:
@@ -2996,16 +3200,6 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                 rem_int = 60
 
             if step_idx == 2:
-                rem_stops = max(0, total_missing_stops - current_done)
-                if current_done >= 3 and step_active_time > 0:
-                    live_rate = step_active_time / float(current_done)
-                    eff_stop_rate = 0.5 * hist_sec_per_stop + 0.5 * live_rate
-                else:
-                    eff_stop_rate = hist_sec_per_stop
-                work_eta = (rem_stops * eff_stop_rate) + (total_inter_batches * hist_sec_per_inter_batch) + (total_rides * hist_sec_per_ride_calc)
-                rem_api_calls = rem_stops + total_inter_batches
-
-            elif step_idx == 3:
                 rem_batches = max(0, total_inter_batches - current_done)
                 if current_done >= 3 and step_active_time > 0:
                     live_rate = step_active_time / float(current_done)
@@ -3015,7 +3209,7 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                 work_eta = (rem_batches * eff_batch_rate) + (total_rides * hist_sec_per_ride_calc)
                 rem_api_calls = rem_batches
 
-            elif step_idx == 4:
+            elif step_idx == 3:
                 rem_rides = max(0, total_rides - current_done)
                 if current_done >= 3 and step_active_time > 0:
                     live_rate = step_active_time / float(current_done)
@@ -3037,47 +3231,35 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
             return max(0, int(round(work_eta)))
 
         # ==========================================
-        # SCHRITT 2: Haltestellen laden (primär lokal aus Payload)
+        # VORBEREITUNG (still): Haltestellen lokal anreichern + seltener API-Fallback
         # ==========================================
-        upserted_local = 0
         if embedded_to_upsert:
             upserted_local = upsert_stops_from_station_objects(conn, embedded_to_upsert)
             local_msg = f"   📍 {upserted_local} Haltestellen lokal aus API-Koordinaten angereichert (0 API-Requests)."
             print(local_msg)
             safe_log(log_callback, local_msg)
 
-        if total_missing_stops == 0:
-            detail_msg = (
-                f"{upserted_local} Haltestellen lokal angereichert (0 API-Requests)"
-                if upserted_local > 0
-                else "Keine neuen Haltestellen nötig (alle gecacht)"
-            )
-            report_progress(2, 'Haltestellen herunterladen', 0, 0, detail_msg,
-                            eta_seconds=compute_eta(2, 0, 0),
-                            eta_based_on_history=(telemetry_samples > 0),
-                            eta_sample_count=telemetry_samples)
-        else:
-            init_s_msg = f"   🚏 Haltestellen-Countdown: Noch {total_missing_stops} neue Haltestellen per API zu laden... (Limit: {get_remaining()})"
+        if total_missing_stops > 0:
+            init_s_msg = f"   🚏 Haltestellen-Fallback: Lade {total_missing_stops} Haltestellen ohne Payload-Koordinaten per API... (Limit: {get_remaining()})"
             print(init_s_msg)
             safe_log(log_callback, init_s_msg)
 
-            t0_step2 = time()
-            sleep_deduction_step2 = 0.0
+            t0_stop_fb = time()
+            sleep_deduction_stop_fb = 0.0
             stops_downloaded = 0
 
             def on_stop_rate_limit(secs=30):
-                nonlocal sleep_deduction_step2
+                nonlocal sleep_deduction_stop_fb
                 t_sl_start = time()
                 for sl_left in range(secs, 0, -1):
-                    act_sec = (time() - t0_step2) - sleep_deduction_step2
-                    eta_val = compute_eta(2, stops_downloaded, act_sec, waiting_sleep_sec=sl_left)
-                    report_progress(2, 'Haltestellen herunterladen', stops_downloaded, total_missing_stops,
+                    report_progress(2, 'Zwischenhalte laden', 0, total_inter_trips,
                                     f"Rate-Limit (HTTP 429) – Pausiere {sl_left} Sekunden...",
                                     rate_limit_waiting=True, rate_limit_sleep_remaining=sl_left,
-                                    eta_seconds=eta_val, eta_based_on_history=(telemetry_samples > 0),
+                                    eta_seconds=compute_eta(2, 0, 0, waiting_sleep_sec=sl_left),
+                                    eta_based_on_history=(telemetry_samples > 0),
                                     eta_sample_count=telemetry_samples)
                     sleep(1)
-                sleep_deduction_step2 += (time() - t_sl_start)
+                sleep_deduction_stop_fb += (time() - t_sl_start)
 
             for idx, s_id in enumerate(api_missing_stop_ids):
                 s_name_guess = missing_stops_dict.get(s_id)
@@ -3085,51 +3267,44 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                                                                     rate_limit_callback=on_stop_rate_limit)
                 stops_downloaded += 1
                 rem = max(0, total_missing_stops - stops_downloaded)
-                s_msg = f"   🚏 Lade Haltestelle: {fetched_name} | Noch {rem} von {total_missing_stops} übrig (Limit: {get_remaining()})"
+                s_msg = f"   🚏 Lade Haltestelle (Fallback): {fetched_name} | Noch {rem} von {total_missing_stops} übrig (Limit: {get_remaining()})"
                 print(s_msg)
                 safe_log(log_callback, s_msg, replace=(stops_downloaded > 1))
 
-                act_sec = (time() - t0_step2) - sleep_deduction_step2
-                eta_val = compute_eta(2, stops_downloaded, act_sec)
-                report_progress(2, 'Haltestellen herunterladen', stops_downloaded, total_missing_stops,
-                                f"Lade Haltestelle: {fetched_name} ({stops_downloaded}/{total_missing_stops})",
-                                eta_seconds=eta_val, eta_based_on_history=(telemetry_samples > 0),
-                                eta_sample_count=telemetry_samples)
-
-            active_sec_step2 = (time() - t0_step2) - sleep_deduction_step2
-            update_download_telemetry(conn, 'sec_per_stop', active_sec_step2, total_missing_stops)
+            active_sec_stop_fb = (time() - t0_stop_fb) - sleep_deduction_stop_fb
+            update_download_telemetry(conn, 'sec_per_stop', active_sec_stop_fb, total_missing_stops)
 
         # ==========================================
-        # SCHRITT 3: Zwischenhaltestellen laden
+        # SCHRITT 2: Zwischenhalte laden
         # ==========================================
         if total_inter_trips == 0:
-            report_progress(3, 'Zwischenhaltestellen laden', 0, 0, "Keine neuen Zwischenhalte nötig",
-                            eta_seconds=compute_eta(3, 0, 0),
+            report_progress(2, 'Zwischenhalte laden', 0, 0, "Keine neuen Zwischenhalte nötig",
+                            eta_seconds=compute_eta(2, 0, 0),
                             eta_based_on_history=(telemetry_samples > 0),
                             eta_sample_count=telemetry_samples)
             inter_stations = {}
         else:
-            t0_step3 = time()
-            sleep_deduction_step3 = 0.0
+            t0_step2 = time()
+            sleep_deduction_step2 = 0.0
 
             def on_inter_rate_limit(secs=30):
-                nonlocal sleep_deduction_step3
+                nonlocal sleep_deduction_step2
                 t_sl_start = time()
                 for sl_left in range(secs, 0, -1):
-                    act_sec = (time() - t0_step3) - sleep_deduction_step3
-                    eta_val = compute_eta(3, 0, act_sec, waiting_sleep_sec=sl_left)
-                    report_progress(3, 'Zwischenhaltestellen laden', 0, total_inter_trips,
+                    act_sec = (time() - t0_step2) - sleep_deduction_step2
+                    eta_val = compute_eta(2, 0, act_sec, waiting_sleep_sec=sl_left)
+                    report_progress(2, 'Zwischenhalte laden', 0, total_inter_trips,
                                     f"Rate-Limit (HTTP 429) – Pausiere {sl_left} Sekunden...",
                                     rate_limit_waiting=True, rate_limit_sleep_remaining=sl_left,
                                     eta_seconds=eta_val, eta_based_on_history=(telemetry_samples > 0),
                                     eta_sample_count=telemetry_samples)
                     sleep(1)
-                sleep_deduction_step3 += (time() - t_sl_start)
+                sleep_deduction_step2 += (time() - t_sl_start)
 
             def on_inter_progress(batches_done, total_b, journeys_done, journeys_tot):
-                act_sec = (time() - t0_step3) - sleep_deduction_step3
-                eta_val = compute_eta(3, batches_done, act_sec)
-                report_progress(3, 'Zwischenhaltestellen laden', journeys_done, journeys_tot,
+                act_sec = (time() - t0_step2) - sleep_deduction_step2
+                eta_val = compute_eta(2, batches_done, act_sec)
+                report_progress(2, 'Zwischenhalte laden', journeys_done, journeys_tot,
                                 f"Zwischenhalte: {journeys_done}/{journeys_tot} Fahrten",
                                 eta_seconds=eta_val, eta_based_on_history=(telemetry_samples > 0),
                                 eta_sample_count=telemetry_samples)
@@ -3144,18 +3319,18 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                 if s.get('checkin', {}).get('trip') is not None
             ]
             save_trip_stopovers(conn, inter_stations, requested_trip_ids=requested_trip_ids)
-            active_sec_step3 = (time() - t0_step3) - sleep_deduction_step3
-            update_download_telemetry(conn, 'sec_per_inter_batch', active_sec_step3, total_inter_batches)
+            active_sec_step2 = (time() - t0_step2) - sleep_deduction_step2
+            update_download_telemetry(conn, 'sec_per_inter_batch', active_sec_step2, total_inter_batches)
 
         # ==========================================
-        # SCHRITT 4: Fahrten berechnen
+        # SCHRITT 3: Fahrten berechnen
         # ==========================================
-        t0_step4 = time()
+        t0_step3 = time()
 
         def on_ride_calc_progress(current_ride, total_r):
-            act_sec = time() - t0_step4
-            eta_val = compute_eta(4, current_ride, act_sec)
-            report_progress(4, 'Fahrten berechnen', current_ride, total_r,
+            act_sec = time() - t0_step3
+            eta_val = compute_eta(3, current_ride, act_sec)
+            report_progress(3, 'Fahrten berechnen', current_ride, total_r,
                             f"Berechne Fahrt {current_ride}/{total_r}",
                             eta_seconds=eta_val, eta_based_on_history=(telemetry_samples > 0),
                             eta_sample_count=telemetry_samples)
@@ -3164,8 +3339,8 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
                              log_callback=log_callback,
                              progress_callback=on_ride_calc_progress)
 
-        active_sec_step4 = time() - t0_step4
-        update_download_telemetry(conn, 'sec_per_ride_calc', active_sec_step4, total_rides)
+        active_sec_step3 = time() - t0_step3
+        update_download_telemetry(conn, 'sec_per_ride_calc', active_sec_step3, total_rides)
 
     cursor.execute("SELECT MAX(statusId) FROM journeys WHERE username = ?", (username,))
     new_max_row = cursor.fetchone()
@@ -3525,7 +3700,7 @@ SHEET_METRICS_SCHEMA = {
         'mode': 'columns',
         'fixed_cols': 1,
         'label': 'Metrik-Spalten (Haltestellen mit Via)',
-        'items': ['Ohne Via', 'Nur Via', 'insgesamt', 'Umsteigequote (%)', 'realative Umsteigequote (%)', 'Letzter Besuch']
+        'items': ['Ohne Via', 'Nur Via', 'insgesamt', 'Umsteigequote (%)', 'realative Umsteigequote (%)', 'Hub-Distanz-Wert', 'Letzter Besuch']
     },
     'extended_stats': {
         'mode': 'rows',
@@ -3783,11 +3958,31 @@ def resolve_filtered_status_ids(conn: sqlite3.Connection, usernames: list[str], 
             conds.append("(origin.stopName = ? OR destination.stopName = ?)")
             params.extend([str(val), str(val)])
         elif col == 'any_stop_via':
-            conds.append("(origin.stopName = ? OR destination.stopName = ? OR j_flt.interStops LIKE ?)")
-            params.extend([str(val), str(val), f'%"{val}"%'])
+            conds.append("""(origin.stopName = ? OR destination.stopName = ? OR j_flt.interStops LIKE ? OR EXISTS (
+                SELECT 1 FROM trip_stopovers ts
+                JOIN stops s_via ON ts.stationId = s_via.id
+                WHERE ts.tripId = j_flt.tripId
+                  AND j_flt.originStopIndex IS NOT NULL
+                  AND j_flt.destinationStopIndex IS NOT NULL
+                  AND ts.stopIndex > j_flt.originStopIndex
+                  AND ts.stopIndex < j_flt.destinationStopIndex
+                  AND COALESCE(ts.cancelled, 0) = 0
+                  AND s_via.stopName = ?
+            ))""")
+            params.extend([str(val), str(val), f'%"{val}"%', str(val)])
         elif col == 'stop_via':
-            conds.append("j_flt.interStops LIKE ?")
-            params.append(f'%"{val}"%')
+            conds.append("""(j_flt.interStops LIKE ? OR EXISTS (
+                SELECT 1 FROM trip_stopovers ts
+                JOIN stops s_via ON ts.stationId = s_via.id
+                WHERE ts.tripId = j_flt.tripId
+                  AND j_flt.originStopIndex IS NOT NULL
+                  AND j_flt.destinationStopIndex IS NOT NULL
+                  AND ts.stopIndex > j_flt.originStopIndex
+                  AND ts.stopIndex < j_flt.destinationStopIndex
+                  AND COALESCE(ts.cancelled, 0) = 0
+                  AND s_via.stopName = ?
+            ))""")
+            params.extend([f'%"{val}"%', str(val)])
         elif col in ('delay', 'arrivalDelay', 'departureDelay'):
             target_field = 'j_flt.departureDelay' if col == 'departureDelay' else 'j_flt.arrivalDelay'
             op = flt.get('op', '=')
@@ -3799,11 +3994,27 @@ def resolve_filtered_status_ids(conn: sqlite3.Connection, usernames: list[str], 
                 params.append(num_val)
             except (ValueError, TypeError):
                 pass
-        elif col.startswith('geo_'):
-            g_col = col.replace('geo_', '')
+        elif col.startswith('geo_via_') or col.startswith('geo_'):
+            is_geo_via = col.startswith('geo_via_')
+            g_col = col.replace('geo_via_', '', 1) if is_geo_via else col.replace('geo_', '', 1)
+            include_inter_geo = is_geo_via or bool(flt.get('include_inter', False))
             if g_col in AVAILABLE_GEO_COLUMNS:
-                conds.append(f"(origin.{g_col} = ? OR destination.{g_col} = ?)")
-                params.extend([str(val), str(val)])
+                if include_inter_geo:
+                    conds.append(f"""(origin.{g_col} = ? OR destination.{g_col} = ? OR EXISTS (
+                        SELECT 1 FROM trip_stopovers ts
+                        JOIN stops s_via ON ts.stationId = s_via.id
+                        WHERE ts.tripId = j_flt.tripId
+                          AND j_flt.originStopIndex IS NOT NULL
+                          AND j_flt.destinationStopIndex IS NOT NULL
+                          AND ts.stopIndex > j_flt.originStopIndex
+                          AND ts.stopIndex < j_flt.destinationStopIndex
+                          AND COALESCE(ts.cancelled, 0) = 0
+                          AND s_via.{g_col} = ?
+                    ))""")
+                    params.extend([str(val), str(val), str(val)])
+                else:
+                    conds.append(f"(origin.{g_col} = ? OR destination.{g_col} = ?)")
+                    params.extend([str(val), str(val)])
         elif col == 'delay_bucket':
             if val == 'early':
                 conds.append("(j_flt.arrivalDelay < 0 AND j_flt.realtimeAvailability = 1)")
@@ -3884,8 +4095,8 @@ def interactive_filter_context(conn: sqlite3.Connection, usernames: list[str], s
             for flt in extra_filters:
                 col = flt.get('col', '')
                 val = flt.get('val')
-                if col.startswith('geo_'):
-                    g_col = col.replace('geo_', '')
+                if col.startswith('geo_via_') or col.startswith('geo_'):
+                    g_col = col.replace('geo_via_', '', 1) if col.startswith('geo_via_') else col.replace('geo_', '', 1)
                     if g_col in AVAILABLE_GEO_COLUMNS and val is not None:
                         stop_conds.append(f"s.{g_col} = ?")
                         stop_params.append(str(val))
@@ -3952,8 +4163,11 @@ def get_user_excel_settings(conn: sqlite3.Connection, username: str) -> dict:
     if not username:
         return get_default_excel_settings()
     cursor = conn.cursor()
-    cursor.execute("SELECT excel_settings FROM user_login_data WHERE owner = ?", (username,))
-    row = cursor.fetchone()
+    try:
+        cursor.execute("SELECT excel_settings FROM user_login_data WHERE owner = ?", (username,))
+        row = cursor.fetchone()
+    except sqlite3.OperationalError:
+        return get_default_excel_settings()
     if row and row[0]:
         try:
             parsed = json.loads(row[0])
@@ -3986,7 +4200,7 @@ def get_user_excel_settings(conn: sqlite3.Connection, username: str) -> dict:
 
 def save_user_excel_settings(conn: sqlite3.Connection, username: str, settings_dict: dict) -> None:
     cursor = conn.cursor()
-    settings_json = json.dumps(settings_dict, ensure_ascii=False)
+    settings_json = json.dumps(settings_dict, ensure_ascii=True)
     cursor.execute(
         """INSERT INTO user_login_data (owner, excel_settings, last_updated)
            VALUES (?, ?, ?)
@@ -4013,24 +4227,68 @@ def sanitize_sheet_name(raw_name: str, used_names: set) -> str:
     return candidate
 
 
-def create_geo_dataframe(conn: sqlite3.Connection, username: str, geo_column: str, start_date: str = '', end_date: str = '') -> pd.DataFrame:
+def _build_stop_visits_cte(date_query: str, include_inter: bool = False, include_username: bool = False, include_visit_time: bool = False) -> str:
+    """Erzeugt eine gemeinsame SQL-CTE (`filtered_journeys`, `all_visits`) für direkte Halte und optional Zwischenhalte aus `trip_stopovers`."""
+    fj_cols = ["originId", "destinationId"]
+    if include_username:
+        fj_cols.append("username")
+    if include_visit_time or include_inter:
+        fj_cols.append("departurePlanned")
+    if include_visit_time:
+        fj_cols.append("arrivalPlanned")
+    if include_inter:
+        fj_cols.extend(["tripId", "originStopIndex", "destinationStopIndex"])
+
+    o_sel = ["originId AS stopId"]
+    d_sel = ["destinationId AS stopId"]
+    v_sel = ["ts.stationId AS stopId"]
+    if include_username:
+        o_sel.insert(0, "username")
+        d_sel.insert(0, "username")
+        v_sel.insert(0, "fj.username")
+    if include_visit_time:
+        o_sel.append("departurePlanned AS visitTime")
+        d_sel.append("arrivalPlanned AS visitTime")
+        v_sel.append("COALESCE(ts.departurePlanned, ts.arrivalPlanned, fj.departurePlanned) AS visitTime")
+    o_sel.append("0 AS is_via")
+    d_sel.append("0 AS is_via")
+    v_sel.append("1 AS is_via")
+
+    branches = [
+        f"SELECT {', '.join(o_sel)} FROM filtered_journeys",
+        f"SELECT {', '.join(d_sel)} FROM filtered_journeys",
+    ]
+    if include_inter:
+        branches.append(f"""SELECT {', '.join(v_sel)}
+        FROM filtered_journeys fj
+        JOIN trip_stopovers ts ON fj.tripId = ts.tripId
+        WHERE fj.originStopIndex IS NOT NULL
+          AND fj.destinationStopIndex IS NOT NULL
+          AND ts.stopIndex > fj.originStopIndex
+          AND ts.stopIndex < fj.destinationStopIndex
+          AND COALESCE(ts.cancelled, 0) = 0""")
+
+    union_sql = "\n        UNION ALL\n        ".join(branches)
+    return f"""WITH filtered_journeys AS (
+        SELECT {', '.join(fj_cols)}
+        FROM journeys {date_query}
+    ),
+    all_visits AS (
+        {union_sql}
+    )"""
+
+
+def create_geo_dataframe(conn: sqlite3.Connection, username: str, geo_column: str, start_date: str = '', end_date: str = '', include_inter: bool = False) -> pd.DataFrame:
     if geo_column not in AVAILABLE_GEO_COLUMNS:
         geo_column = 'countryName'
     params, date_query = params_and_date_query(username, start_date, end_date)
     beautiful_name = AVAILABLE_GEO_COLUMNS.get(geo_column, geo_column)
     stop_clause = getattr(_INTERACTIVE_FILTER_CTX, 'stop_clause', '')
     stop_params = getattr(_INTERACTIVE_FILTER_CTX, 'stop_params', [])
-    
+    cte_sql = _build_stop_visits_cte(date_query, include_inter=bool(include_inter))
+
     query = f"""
-    WITH filtered_journeys AS (
-        SELECT originId, destinationId
-        FROM journeys {date_query}
-    ),
-    all_visits AS (
-        SELECT originId AS stopId FROM filtered_journeys
-        UNION ALL
-        SELECT destinationId AS stopId FROM filtered_journeys
-    )
+    {cte_sql}
     SELECT s.{geo_column} AS '{beautiful_name}', COUNT(*) AS Besuche
     FROM all_visits v
     JOIN stops s ON v.stopId = s.id
@@ -4176,7 +4434,10 @@ def create_user_stops_dataframe(conn: sqlite3.Connection, username: str, start_d
                 UNION ALL
                 SELECT destinationId AS stopId, arrivalPlanned AS visitTime FROM filtered_journeys
             )
-            SELECT s.stopName, s.latitude, s.longitude, COUNT(*) AS Besuche, MAX(v.visitTime) AS Letzter_Besuch
+            SELECT s.stopName, s.latitude, s.longitude, COUNT(*) AS Besuche,
+                   MAX(CASE WHEN datetime(v.visitTime) <= datetime('now')
+                            THEN datetime(v.visitTime) || 'Z'
+                            ELSE NULL END) AS Letzter_Besuch
             FROM all_visits v
             JOIN stops s ON v.stopId = s.id
             WHERE 1=1 {stop_clause}
@@ -4233,79 +4494,186 @@ def create_user_stops_dataframe_with_inter(conn: sqlite3.Connection, username: s
     cursor = conn.cursor()
     base_df = base_df.rename(columns={base_df.columns[0]: 'Haltestelle', 'Besuche': 'Ohne Via'}, copy=True)
 
-    params, date_query = params_and_date_query(username, start_date, end_date)
-
-    # Für Via-Halte ebenfalls die Planzeit verwenden
-    cursor.execute(f"SELECT departurePlanned, interStops FROM journeys {date_query}", params)
-    rows = cursor.fetchall()
-
-    inter_stops_list = []
-    inter_stops_last_visit = {}
-
-    for row in rows:
-        dep_time = row[0]
-        try:
-            stops = json.loads(row[1])
-            inter_stops_list.extend(stops)
-            for stop in stops:
-                if stop not in inter_stops_last_visit or (dep_time and dep_time > inter_stops_last_visit[stop]):
-                    inter_stops_last_visit[stop] = dep_time
-        except (json.decoder.JSONDecodeError, TypeError):
-            continue
-
     stop_clause = getattr(_INTERACTIVE_FILTER_CTX, 'stop_clause', '')
     stop_params = getattr(_INTERACTIVE_FILTER_CTX, 'stop_params', [])
+
+    params_j, date_query_j = params_and_date_query(username, start_date, end_date, "j")
+    date_query_j = re.sub(r'(?<!\.)\bstatusId\b', 'j.statusId', date_query_j)
+
+    inter_counts = Counter()
+    inter_last_dt = {}
+    inter_last_raw = {}
+    coord_lookup = {}
+
+    # 1. Primärquelle: trip_stopovers JOIN stops für Fahrten mit gültigen Stop-Indizes
+    ts_query = f"""
+        SELECT s.stopName,
+               MAX(s.latitude) AS latitude,
+               MAX(s.longitude) AS longitude,
+               COUNT(*) AS via_cnt,
+               MAX(CASE WHEN datetime(COALESCE(ts.departurePlanned, ts.arrivalPlanned, j.departurePlanned)) <= datetime('now')
+                        THEN datetime(COALESCE(ts.departurePlanned, ts.arrivalPlanned, j.departurePlanned)) || 'Z'
+                        ELSE NULL END) AS last_via_utc
+        FROM journeys j
+        JOIN trip_stopovers ts ON j.tripId = ts.tripId
+        JOIN stops s ON ts.stationId = s.id
+        {date_query_j}
+          AND j.originStopIndex IS NOT NULL
+          AND j.destinationStopIndex IS NOT NULL
+          AND ts.stopIndex > j.originStopIndex
+          AND ts.stopIndex < j.destinationStopIndex
+          AND COALESCE(ts.cancelled, 0) = 0
+          {stop_clause}
+        GROUP BY s.stopName
+    """
+    cursor.execute(ts_query, params_j + stop_params)
+    for stop_name, lat_val, lon_val, via_cnt, last_via_utc in cursor.fetchall():
+        if not stop_name:
+            continue
+        inter_counts[stop_name] += int(via_cnt or 0)
+        if lat_val is not None and lon_val is not None and stop_name not in coord_lookup:
+            try:
+                coord_lookup[stop_name] = (float(lat_val), float(lon_val))
+            except (TypeError, ValueError):
+                pass
+        if last_via_utc:
+            dt_val = _parse_api_utc_dt(last_via_utc)
+            if dt_val is not None:
+                prev_dt = inter_last_dt.get(stop_name)
+                if prev_dt is None or dt_val > prev_dt:
+                    inter_last_dt[stop_name] = dt_val
+                    inter_last_raw[stop_name] = last_via_utc
+
+    # 2. Fallback: Legacy-Fahrten ohne originStopIndex/destinationStopIndex oder ohne trip_stopovers-Einträge über interStops-JSON
+    params, date_query = params_and_date_query(username, start_date, end_date)
+    cursor.execute(
+        f"""SELECT departurePlanned, interStops FROM journeys {date_query}
+            AND (
+                originStopIndex IS NULL
+                OR destinationStopIndex IS NULL
+                OR tripId IS NULL
+                OR NOT EXISTS (SELECT 1 FROM trip_stopovers ts WHERE ts.tripId = journeys.tripId)
+            )""",
+        params
+    )
+    legacy_rows = cursor.fetchall()
+
+    now_utc = datetime.now(timezone.utc)
+    allowed_stop_names = None
     if stop_clause:
         cursor.execute(f"SELECT stopName FROM stops s WHERE 1=1 {stop_clause}", stop_params)
         allowed_stop_names = {r[0] for r in cursor.fetchall() if r[0]}
-        inter_stops_list = [s for s in inter_stops_list if s in allowed_stop_names]
-        inter_stops_last_visit = {s: t for s, t in inter_stops_last_visit.items() if s in allowed_stop_names}
         if not base_df.empty and 'Haltestelle' in base_df.columns:
             base_df = base_df[base_df['Haltestelle'].isin(allowed_stop_names)]
 
-    inter_counts = Counter(inter_stops_list)
+    for dep_time, inter_json in legacy_rows:
+        if not inter_json:
+            continue
+        dep_dt = _parse_api_utc_dt(dep_time)
+        is_past_or_now = (dep_dt is not None and dep_dt <= now_utc)
+        try:
+            stops_list = json.loads(inter_json)
+            if not isinstance(stops_list, list):
+                continue
+            for stop_name in stops_list:
+                if not stop_name:
+                    continue
+                if allowed_stop_names is not None and stop_name not in allowed_stop_names:
+                    continue
+                inter_counts[stop_name] += 1
+                if is_past_or_now:
+                    prev_dt = inter_last_dt.get(stop_name)
+                    if prev_dt is None or dep_dt > prev_dt:
+                        inter_last_dt[stop_name] = dep_dt
+                        inter_last_raw[stop_name] = dep_time
+        except (json.decoder.JSONDecodeError, TypeError):
+            continue
+
     inter_df_data = []
-    for stop, count in inter_counts.items():
-        inter_df_data.append(
-            {'Haltestelle': stop, 'Nur Via': count, 'Letzter_Besuch_Via': inter_stops_last_visit.get(stop)})
+    for stop_name, count in inter_counts.items():
+        inter_df_data.append({
+            'Haltestelle': stop_name,
+            'Nur Via': count,
+            'Letzter_Besuch_Via': inter_last_raw.get(stop_name)
+        })
 
     inter_df = pd.DataFrame(inter_df_data)
     if not inter_df.empty:
         # Als echtes datetime-Objekt (ohne Zeitzone) belassen
-        inter_df['Letzter Besuch'] = pd.to_datetime(inter_df['Letzter_Besuch_Via'], utc=True,
-                                                    errors='coerce').dt.tz_convert('Europe/Berlin').dt.tz_localize(None)
+        inter_df['Letzter Besuch'] = pd.to_datetime(
+            inter_df['Letzter_Besuch_Via'], utc=True, errors='coerce'
+        ).dt.tz_convert('Europe/Berlin').dt.tz_localize(None)
         inter_df.drop(columns=['Letzter_Besuch_Via'], inplace=True)
     else:
         inter_df = pd.DataFrame(columns=['Haltestelle', 'Nur Via', 'Letzter Besuch'])
 
     merged_df = pd.merge(base_df, inter_df, on='Haltestelle', how='outer')
 
-    merged_df['Nur Via'] = pd.to_numeric(merged_df['Nur Via'], errors='coerce').fillna(0)
-    merged_df['Ohne Via'] = pd.to_numeric(merged_df['Ohne Via'], errors='coerce').fillna(0)
+    merged_df['Nur Via'] = pd.to_numeric(merged_df['Nur Via'], errors='coerce').fillna(0).astype(int)
+    merged_df['Ohne Via'] = pd.to_numeric(merged_df['Ohne Via'], errors='coerce').fillna(0).astype(int)
 
     # Leere Felder bei nie durchfahrenen Haltestellen jetzt mit "Nie" füllen.
-    # Da wir vorher echte datetime-Objekte hatten, ergibt dieser Mix in Pandas
-    # eine "Object"-Spalte, die in Excel korrekt als Mix aus Daten und Text geschrieben wird.
     if 'Letzter Besuch' in merged_df.columns:
-        merged_df['Letzter Besuch'] = merged_df['Letzter Besuch'].fillna('Nie')
+        merged_df['Letzter Besuch'] = merged_df['Letzter Besuch'].astype(object).fillna('Nie')
+    else:
+        merged_df['Letzter Besuch'] = pd.Series(['Nie'] * len(merged_df), dtype=object)
 
     merged_df['insgesamt'] = merged_df['Nur Via'] + merged_df['Ohne Via']
-    merged_df['Umsteigequote (%)'] = ((merged_df['Ohne Via'] / merged_df['insgesamt']) * 100).astype(float).round(2)
+    denom_total = merged_df['insgesamt'].replace(0, 1)
+    merged_df['Umsteigequote (%)'] = ((merged_df['Ohne Via'] / denom_total) * 100).astype(float).round(2)
     merged_df['realative Umsteigequote (%)'] = (((merged_df['Ohne Via'] / 2) / (
             merged_df['insgesamt'] - merged_df['Ohne Via']).clip(lower=1)) * 100).astype(float).round(2)
 
-    # Letzter Besuch ganz nach rechts schieben
-    if 'Letzter Besuch' in merged_df.columns:
-        cols = list(merged_df.columns)
-        cols.remove('Letzter Besuch')
-        cols.append('Letzter Besuch')
-        merged_df = merged_df[cols]
+    # Fehlende Koordinaten für alle Haltestellen aus stops nachladen
+    cursor.execute("SELECT stopName, latitude, longitude FROM stops WHERE latitude IS NOT NULL AND longitude IS NOT NULL")
+    for s_name, lat_val, lon_val in cursor.fetchall():
+        if s_name and s_name not in coord_lookup:
+            try:
+                coord_lookup[s_name] = (float(lat_val), float(lon_val))
+            except (TypeError, ValueError):
+                pass
 
-    merged_df.index = merged_df['insgesamt'].rank(method='min', ascending=False).astype(int)
+    # Erst nach 'insgesamt' absteigend sortieren, bevor Hub und Hub-Distanz-Wert bestimmt werden
+    merged_df.sort_values(by=['insgesamt', 'Ohne Via'], ascending=[False, False], inplace=True)
+    merged_df = merged_df.reset_index(drop=True)
+
+    merged_df['latitude'] = merged_df['Haltestelle'].map(lambda n: coord_lookup[n][0] if n in coord_lookup else None)
+    merged_df['longitude'] = merged_df['Haltestelle'].map(lambda n: coord_lookup[n][1] if n in coord_lookup else None)
+    merged_df['latitude'] = pd.to_numeric(merged_df['latitude'], errors='coerce')
+    merged_df['longitude'] = pd.to_numeric(merged_df['longitude'], errors='coerce')
+
+    valid_coords_mask = merged_df['latitude'].notna() & merged_df['longitude'].notna()
+    hub_dist_col = [None] * len(merged_df)
+    if valid_coords_mask.any():
+        valid_positions = np.flatnonzero(valid_coords_mask.to_numpy())
+        hub_pos = int(valid_positions[0])
+        lat_hub = float(merged_df.iloc[hub_pos]['latitude'])
+        lon_hub = float(merged_df.iloc[hub_pos]['longitude'])
+        lat1_rad, lon1_rad = np.radians(lat_hub), np.radians(lon_hub)
+        lat2_rad = np.radians(merged_df.loc[valid_coords_mask, 'latitude'])
+        lon2_rad = np.radians(merged_df.loc[valid_coords_mask, 'longitude'])
+        dlat = lat2_rad - lat1_rad
+        dlon = lon2_rad - lon1_rad
+        a = np.sin(dlat / 2.0) ** 2 + np.cos(lat1_rad) * np.cos(lat2_rad) * np.sin(dlon / 2.0) ** 2
+        dist = 6371000.0 * (2.0 * np.arctan2(np.sqrt(a), np.sqrt(1.0 - a)))
+        rel_series = (merged_df.loc[valid_coords_mask, 'insgesamt'] * np.sqrt(dist) / 1000.0).round(3)
+        for idx_pos, val_rel in zip(valid_positions, rel_series.tolist()):
+            hub_dist_col[int(idx_pos)] = "∞" if int(idx_pos) == hub_pos else float(val_rel)
+
+    merged_df['Hub-Distanz-Wert'] = pd.Series(hub_dist_col, index=merged_df.index, dtype=object)
+    merged_df.drop(columns=['latitude', 'longitude'], inplace=True, errors='ignore')
+
+    # 'Hub-Distanz-Wert' direkt vor 'Letzter Besuch' platzieren und 'Letzter Besuch' ganz rechts halten
+    cols = [c for c in merged_df.columns if c not in ('Hub-Distanz-Wert', 'Letzter Besuch')]
+    cols.extend(['Hub-Distanz-Wert', 'Letzter Besuch'])
+    merged_df = merged_df[cols]
+
+    if not merged_df.empty:
+        merged_df.index = merged_df['insgesamt'].rank(method='min', ascending=False).astype(int)
     merged_df = merged_df.rename(columns={'Haltestelle': f'Haltestelle ({len(merged_df)})'})
     merged_df.index.name = 'Platz'
-    merged_df.sort_values(by=['insgesamt'], ascending=False, inplace=True)
     return merged_df
+
 
 def create_user_excel_file(conn: sqlite3.Connection, username: str | list[str] | tuple[str, ...], start_date: str = '', end_date: str = '',
                            create_picture: bool = True, custom_settings: dict = None,
@@ -4323,10 +4691,15 @@ def create_user_excel_file(conn: sqlite3.Connection, username: str | list[str] |
     if not user_sheets:
         user_sheets = get_default_excel_settings()['user_sheets']
 
-    needs_stops = any(s.get('type') in ('stops', 'stops_via', 'extended_stats') for s in user_sheets)
+    needs_stops = any(
+        s.get('type') in ('stops', 'stops_via')
+        or (s.get('type') == 'extended_stats' and not bool(s.get('include_inter', False)))
+        for s in user_sheets
+    )
     needs_temporal = any(s.get('type') == 'temporal' for s in user_sheets)
 
     stop_dataframe = create_user_stops_dataframe(**kwargs) if needs_stops else None
+    stops_via_dataframe = None
     temporal_base_df = get_temporal_base_dataframe(**kwargs, create_picture=create_picture) if needs_temporal else None
 
     all_dataframes = []
@@ -4348,9 +4721,17 @@ def create_user_excel_file(conn: sqlite3.Connection, username: str | list[str] |
         elif stype == 'stops':
             df = stop_dataframe.copy() if stop_dataframe is not None else create_user_stops_dataframe(**kwargs)
         elif stype == 'stops_via':
-            df = create_user_stops_dataframe_with_inter(**kwargs, base_dataframe=stop_dataframe)
+            if stops_via_dataframe is None:
+                stops_via_dataframe = create_user_stops_dataframe_with_inter(**kwargs, base_dataframe=stop_dataframe)
+            df = stops_via_dataframe.copy()
         elif stype == 'extended_stats':
-            df = create_user_extended_stats(**kwargs, base_dataframe=stop_dataframe)
+            ext_include_inter = bool(sheet_cfg.get('include_inter', False))
+            if ext_include_inter:
+                if stops_via_dataframe is None:
+                    stops_via_dataframe = create_user_stops_dataframe_with_inter(**kwargs, base_dataframe=stop_dataframe)
+                df = create_user_extended_stats(**kwargs, base_dataframe=stops_via_dataframe, include_inter=True)
+            else:
+                df = create_user_extended_stats(**kwargs, base_dataframe=stop_dataframe, include_inter=False)
         elif stype == 'grouped':
             args = [a for a in sheet_cfg.get('args', ['category']) if a]
             if not args:
@@ -4369,7 +4750,10 @@ def create_user_excel_file(conn: sqlite3.Connection, username: str | list[str] |
             df = create_temporal_stats_dataframe(temporal_base_df, grouping_type=g_type, username=user_str)
         elif stype == 'geo':
             g_col = sheet_cfg.get('geo_column', 'countryName')
-            df = create_geo_dataframe(conn, username, g_col, start_date, end_date)
+            df = create_geo_dataframe(
+                conn, username, g_col, start_date, end_date,
+                include_inter=bool(sheet_cfg.get('include_inter', False))
+            )
 
         if df is not None:
             num_args = len([a for a in sheet_cfg.get('args', ['category']) if a]) if stype == 'grouped' else 1
@@ -4414,14 +4798,25 @@ def create_user_excel_file(conn: sqlite3.Connection, username: str | list[str] |
 
 
 def create_user_extended_stats(conn: sqlite3.Connection, username: str, start_date: str = '',
-                               end_date: str = '', base_dataframe: pd.DataFrame = None) -> pd.DataFrame:
-    base_df = base_dataframe.copy() if base_dataframe is not None and not base_dataframe.empty else create_user_stops_dataframe(conn, username, start_date, end_date)
+                               end_date: str = '', base_dataframe: pd.DataFrame = None,
+                               include_inter: bool = False) -> pd.DataFrame:
+    if base_dataframe is not None and not base_dataframe.empty:
+        base_df = base_dataframe.copy()
+    elif include_inter:
+        base_df = create_user_stops_dataframe_with_inter(conn, username, start_date, end_date)
+    else:
+        base_df = create_user_stops_dataframe(conn, username, start_date, end_date)
+
     actionradius = 0.0
-    if not base_df.empty and len(base_df) > 1 and 'Besuche' in base_df.columns and 'Hub-Distanz-Wert' in base_df.columns:
-        besuche_sum = float(base_df['Besuche'].iloc[1:].sum())
-        if besuche_sum > 0:
-            hub_sum = float(base_df['Hub-Distanz-Wert'].iloc[1:].sum())
-            actionradius = round(((hub_sum / besuche_sum) ** 2) * 1000.0, 3)
+    visit_col = 'insgesamt' if 'insgesamt' in base_df.columns else ('Besuche' if 'Besuche' in base_df.columns else None)
+    if not base_df.empty and len(base_df) > 1 and visit_col and 'Hub-Distanz-Wert' in base_df.columns:
+        valid_hub = pd.to_numeric(base_df['Hub-Distanz-Wert'], errors='coerce')
+        valid_mask = valid_hub.notna()
+        if valid_mask.any():
+            besuche_sum = float(pd.to_numeric(base_df.loc[valid_mask, visit_col], errors='coerce').fillna(0).sum())
+            if besuche_sum > 0:
+                hub_sum = float(valid_hub.loc[valid_mask].sum())
+                actionradius = round(((hub_sum / besuche_sum) ** 2) * 1000.0, 3)
 
     params, date_query = params_and_date_query(username, start_date, end_date)
     query_errors = f"SELECT departureManual, departureFromRealtime, departurePlanned, arrivalManual, arrivalFromRealtime, arrivalPlanned, arrivalDelay FROM journeys {date_query}"
@@ -4437,22 +4832,17 @@ def create_user_extended_stats(conn: sqlite3.Connection, username: str, start_da
     rmse_manual = np.sqrt((all_diffs ** 2).mean()) if not all_diffs.empty else 0.0
     sigma_delay = df_err['arrivalDelay'].std() if df_err['arrivalDelay'].count() > 1 else 0.0
 
+    cte_coords = _build_stop_visits_cte(date_query, include_inter=bool(include_inter))
+    stop_clause = getattr(_INTERACTIVE_FILTER_CTX, 'stop_clause', '')
+    stop_params = getattr(_INTERACTIVE_FILTER_CTX, 'stop_params', [])
     query_coords = f"""
-        WITH filtered_journeys AS (
-            SELECT originId, destinationId
-            FROM journeys {date_query}
-        ),
-        all_visits AS (
-            SELECT originId AS stopId FROM filtered_journeys
-            UNION ALL
-            SELECT destinationId AS stopId FROM filtered_journeys
-        )
+        {cte_coords}
         SELECT DISTINCT s.stopName, s.latitude, s.longitude
         FROM all_visits v
         JOIN stops s ON v.stopId = s.id
-        WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+        WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL {stop_clause}
     """
-    df_coords = pd.read_sql_query(query_coords, conn, params=params)
+    df_coords = pd.read_sql_query(query_coords, conn, params=params + stop_params)
 
     nord, sued, ost, west = 'N/A', 'N/A', 'N/A', 'N/A'
     max_dist_stop = 'N/A'
@@ -4470,8 +4860,14 @@ def create_user_extended_stats(conn: sqlite3.Connection, username: str, start_da
         west = df_coords.loc[df_coords['longitude'].idxmin(), 'stopName']
 
         if not base_df.empty:
-            hub_name = base_df.iloc[0, 0]
-            hub_row = df_coords[df_coords['stopName'] == hub_name]
+            hub_row = pd.DataFrame()
+            if 'Hub-Distanz-Wert' in base_df.columns:
+                inf_rows = base_df[base_df['Hub-Distanz-Wert'] == '∞']
+                if not inf_rows.empty:
+                    hub_row = df_coords[df_coords['stopName'] == inf_rows.iloc[0, 0]]
+            if hub_row.empty:
+                hub_name = base_df.iloc[0, 0]
+                hub_row = df_coords[df_coords['stopName'] == hub_name]
 
             if not hub_row.empty:
                 hub_lat, hub_lon = hub_row['latitude'].values[0], hub_row['longitude'].values[0]
@@ -5091,19 +5487,83 @@ def encode_geojson_geometry(geom_str: str | dict | None) -> list[str]:
     return encoded_lines
 
 
-def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, log_callback=None) -> dict:
+def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, log_callback=None,
+                    progress_callback=None, rate_limit_callback=None, check_stop_callback=None,
+                    batch_callback=None) -> dict:
     polyline_data = {}
     current_index = 0
     total = len(status_ids)
     cursor = conn.cursor()
 
+    total_batches = math.ceil(total / 50.0) if total > 0 else 0
+    telemetry_metrics, telemetry_samples = get_telemetry_metrics(conn)
+    hist_sec_per_batch = telemetry_metrics.get('sec_per_polyline_batch', 0.75)
+    t0 = time()
+    sleep_deduction = 0.0
+    batches_done = 0
+
+    def compute_poly_eta(done_batches: int, act_sec: float, waiting_sleep_sec: int = 0) -> int:
+        rem_batches = max(0, total_batches - done_batches)
+        if done_batches >= 2 and act_sec > 0:
+            live_rate = act_sec / float(done_batches)
+            eff_rate = 0.5 * hist_sec_per_batch + 0.5 * live_rate
+        else:
+            eff_rate = hist_sec_per_batch
+        work_eta = rem_batches * eff_rate
+        try:
+            rem_int = int(get_remaining())
+        except Exception:
+            rem_int = 60
+        if rem_batches > rem_int:
+            expected_waits = math.ceil((rem_batches - rem_int) / 60.0)
+            work_eta += expected_waits * 30.0
+        if waiting_sleep_sec > 0:
+            work_eta += waiting_sleep_sec
+        return max(0, int(round(work_eta)))
+
+    def emit_progress(done_items: int, detail_msg: str, rl_waiting: bool = False,
+                      rl_sleep: int = 0, wait_extra: int = 0) -> None:
+        if not progress_callback:
+            return
+        act_sec = max(0.0, (time() - t0) - sleep_deduction)
+        eta_val = compute_poly_eta(batches_done, act_sec, waiting_sleep_sec=wait_extra)
+        try:
+            rem_val = int(get_remaining())
+        except Exception:
+            rem_val = 60
+        step_pct = int(round((done_items / float(total)) * 100)) if total > 0 else 100
+        progress_callback({
+            'step_index': 1,
+            'step_count': 1,
+            'step_name': 'Polylines herunterladen',
+            'step_current': min(done_items, total),
+            'step_total': total,
+            'step_percent': step_pct,
+            'step_detail': detail_msg,
+            'rate_limit_remaining': rem_val,
+            'rate_limit_max': max(500, rem_val),
+            'rate_limit_waiting': rl_waiting,
+            'rate_limit_sleep_remaining': rl_sleep,
+            'eta_seconds': eta_val,
+            'eta_based_on_history': (telemetry_samples > 0),
+            'eta_sample_count': telemetry_samples
+        })
+
+    if total > 0:
+        emit_progress(0, f"Polylines geladen: 0 / {total} Fahrten")
+
     while total > current_index:
+        if check_stop_callback and check_stop_callback():
+            raise StopTaskException("⚠️ Polyline-Download wurde vom Benutzer gestoppt.")
+
         batch = status_ids[current_index:current_index + 50]
         joined_ids = "%2C".join(str(sid) for sid in batch)
         url = f"https://traewelling.de/api/v1/polyline/{joined_ids}"
 
         repeat_bool = True
         while repeat_bool:
+            if check_stop_callback and check_stop_callback():
+                raise StopTaskException("⚠️ Polyline-Download wurde vom Benutzer gestoppt.")
             try:
                 response, api_token = traewelling_api_get(url, api_token, conn=conn)
                 set_remaining(response.headers.get('x-ratelimit-remaining'))
@@ -5134,34 +5594,62 @@ def fetch_polylines(conn: sqlite3.Connection, api_token: str, status_ids: list, 
                     cursor.execute("REPLACE INTO polylines(statusId, geometry) VALUES(?, ?)", (sid_key, geom_str))
 
                 conn.commit()  # Speichert direkt nach jedem 50er-Block ab
+                if batch_callback:
+                    batch_callback(batch_geom)
 
                 repeat_bool = False
                 current_index += 50
+                batches_done += 1
+                done_items = min(current_index, total)
                 rem_lines = max(0, total - current_index)
                 cd_msg = f'   🗺️ Polylines-Countdown: Noch {rem_lines} von {total} Linien verbleibend... (Limit: {get_remaining()})'
                 print(cd_msg)
                 safe_log(log_callback, cd_msg, replace=(current_index > 50))
+                emit_progress(done_items, f"Polylines geladen: {done_items} / {total} Fahrten")
             except Exception as e:
+                if isinstance(e, StopTaskException):
+                    raise
                 if isinstance(e, requests.exceptions.HTTPError) and e.response is not None and e.response.status_code == 429:
-                    sleep(30)
+                    t_sl_start = time()
+                    if rate_limit_callback:
+                        rate_limit_callback(30)
+                    else:
+                        done_items = min(current_index, total)
+                        for sl_left in range(30, 0, -1):
+                            if check_stop_callback and check_stop_callback():
+                                raise StopTaskException("⚠️ Polyline-Download wurde vom Benutzer gestoppt.")
+                            emit_progress(done_items, f"Rate-Limit (HTTP 429) – Pausiere {sl_left} Sekunden...",
+                                          rl_waiting=True, rl_sleep=sl_left, wait_extra=sl_left)
+                            sleep(1)
+                    sleep_deduction += (time() - t_sl_start)
                 else:
                     log_error_to_db(username=None, error=e, context=f"fetch_polylines ({url})", conn=conn)
                     repeat_bool = False
                     current_index += 50
+                    batches_done += 1
+                    done_items = min(current_index, total)
 
                     # Schreibe auch im Fehlerfall (vermutlich Leerdaten) in die DB,
                     # um endlose Retries bei fehlenden Polylines zu vermeiden.
                     for sid in batch:
-                        cursor.execute("REPLACE INTO polylines(statusId, geometry) VALUES(?, ?)", (sid, ""))
+                        try:
+                            sid_key = int(sid)
+                        except (TypeError, ValueError):
+                            sid_key = sid
+                        cursor.execute("REPLACE INTO polylines(statusId, geometry) VALUES(?, ?)", (sid_key, ""))
                     conn.commit()
+                    emit_progress(done_items, f"Polylines geladen: {done_items} / {total} Fahrten")
 
     if total > 0:
+        if batches_done > 0:
+            active_sec = max(0.0, (time() - t0) - sleep_deduction)
+            update_download_telemetry(conn, 'sec_per_polyline_batch', active_sec, batches_done)
         safe_log(log_callback, f"   ✅ Alle {total} Streckengrafiken (Polylines) erfolgreich heruntergeladen.")
     return polyline_data
 
 def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = True, start_date: str = '',
                      end_date: str = '', log_callback=None, lite_version: bool = False,
-                     creator_username: str | None = None) -> str | None:
+                     creator_username: str | None = None, include_inter: bool = False) -> str | None:
     if usernames is True:
         usernames = pd.read_sql('SELECT username FROM users', conn)['username'].tolist()
     elif isinstance(usernames, str):
@@ -5185,35 +5673,56 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
         user_color_map[u] = '#4363d8' if is_single_user else colors[i % len(colors)]
 
     placeholders = ','.join(['?'] * len(usernames))
-    date_query = ""
+    date_query_j = ""
     params_date = []
     if start_date:
-        date_query += " AND arrivalFinal > ?"
+        date_query_j += " AND j.arrivalFinal > ?"
         params_date.append(start_date)
     if end_date:
-        date_query += " AND departureFinal < ?"
+        date_query_j += " AND j.departureFinal < ?"
         end_date_str = end_date + 'T23:59:59' if len(end_date) == 10 else end_date
         params_date.append(end_date_str)
 
-    base_params = usernames + params_date
+    vis_sql_j = get_shared_visibility_query('j')
+    load_via = (not lite_version) or bool(include_inter)
+    via_branch = """
+        UNION ALL
+        SELECT fj.username, ts.stationId AS stopId,
+               COALESCE(ts.departurePlanned, ts.arrivalPlanned, fj.departurePlanned) AS visitTime,
+               1 AS is_via
+        FROM filtered_journeys fj
+        JOIN trip_stopovers ts ON fj.tripId = ts.tripId
+        WHERE fj.originStopIndex IS NOT NULL
+          AND fj.destinationStopIndex IS NOT NULL
+          AND ts.stopIndex > fj.originStopIndex
+          AND ts.stopIndex < fj.destinationStopIndex
+          AND COALESCE(ts.cancelled, 0) = 0
+    """ if load_via else ""
 
     query = f"""
-        SELECT username, originId, departurePlanned 
-        FROM journeys 
-        WHERE username IN ({placeholders}) {date_query} {get_shared_visibility_query()}
+        WITH filtered_journeys AS (
+            SELECT j.username, j.originId, j.destinationId, j.departurePlanned, j.arrivalPlanned,
+                   j.tripId, j.originStopIndex, j.destinationStopIndex
+            FROM journeys j
+            WHERE j.username IN ({placeholders}) {date_query_j} {vis_sql_j}
+        )
+        SELECT username, originId AS stopId, departurePlanned AS visitTime, 0 AS is_via FROM filtered_journeys
         UNION ALL
-        SELECT username, destinationId, arrivalPlanned 
-        FROM journeys 
-        WHERE username IN ({placeholders}) {date_query} {get_shared_visibility_query()}
+        SELECT username, destinationId AS stopId, arrivalPlanned AS visitTime, 0 AS is_via FROM filtered_journeys
+        {via_branch}
     """
-    cursor.execute(query, base_params + base_params)
+    cursor.execute(query, list(usernames) + params_date)
     visits = cursor.fetchall()
 
     if not visits:
         return None
 
+    stop_clause = getattr(_INTERACTIVE_FILTER_CTX, 'stop_clause', '')
+    stop_params = getattr(_INTERACTIVE_FILTER_CTX, 'stop_params', [])
     cursor.execute(
-        "SELECT id, stopName, latitude, longitude, timezone FROM stops WHERE latitude IS NOT NULL AND longitude IS NOT NULL")
+        f"SELECT s.id, s.stopName, s.latitude, s.longitude, s.timezone FROM stops s WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL {stop_clause}",
+        stop_params
+    )
     stops_dict = {row[0]: {'name': row[1], 'lat': float(row[2]), 'lon': float(row[3]), 'tz': row[4] or 'Europe/Berlin',
                            'visits': []} for row in cursor.fetchall() if row[2] and row[3]}
 
@@ -5222,7 +5731,7 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
     all_users = set()
 
     for row in visits:
-        u, s_id, t = row
+        u, s_id, t, is_via = row
         if s_id in stops_dict:
             if t:
                 year = t[:4]
@@ -5231,7 +5740,7 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
                 year = 'Unbekannt'
                 month = 'Unbekannt'
 
-            stops_dict[s_id]['visits'].append({'u': u, 't': t})
+            stops_dict[s_id]['visits'].append({'u': u, 't': t, 'via': int(is_via or 0)})
             all_years.add(year)
             all_months.add(month)
             all_users.add(u)
@@ -5413,6 +5922,7 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
         years_list = json.dumps(sorted(list(all_years), reverse=True))
         months_list = json.dumps(sorted(list(all_months)))
         users_list = json.dumps(sorted(list(all_users)))
+        checked_inter_attr = " checked" if include_inter else ""
 
         html_content = f"""<!DOCTYPE html>
 <html lang="de">
@@ -5481,6 +5991,7 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
             html += '<label>Darstellung</label><select id="mapType" onchange="renderMap()"><option value="pins">Pins mit Zahlen</option><option value="heatmap">Heatmap</option></select>';
             html += '<label>Wert</label><select id="valType" onchange="renderMap()"><option value="visits">Anzahl Besuche</option><option value="hub">Hub-Distanz-Wert</option></select>';
             html += '<label>Zusatz-Ebenen</label>';
+            html += '<label style="font-weight:normal; margin-top: 2px;"><input type="checkbox" id="includeInterStops"{checked_inter_attr} onchange="renderMap()"> Zwischenhaltestellen einschließen</label>';
             html += '<label style="font-weight:normal; margin-top: 2px;"><input type="checkbox" id="showHubs" checked onchange="renderMap()"> Haupthaltestellen umkreisen</label>';
             html += '<label style="font-weight:normal; margin-top: 2px;"><input type="checkbox" id="showRadii" checked onchange="renderMap()"> Aktionsradius einzeichnen</label>';
             html += '<label style="font-weight:normal; margin-top: 2px;"><input type="checkbox" id="showBounds" checked onchange="renderMap()"> Extrema-Box einzeichnen</label>';
@@ -5541,6 +6052,8 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
             var typeF = document.getElementById('mapType').value;
             var valF = document.getElementById('valType').value;
 
+            var includeInterEl = document.getElementById('includeInterStops');
+            var includeInter = includeInterEl ? includeInterEl.checked : false;
             var showHubs = document.getElementById('showHubs').checked;
             var showRadii = document.getElementById('showRadii').checked;
             var showBounds = document.getElementById('showBounds').checked;
@@ -5569,6 +6082,7 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
                 var stopTotal = 0;
 
                 stop.visits.forEach(v => {{
+                    if (!includeInter && v.via === 1) return;
                     if (userStats[v.u]) {{
                         var year = v.t ? v.t.substring(0,4) : 'Unbekannt';
                         var month = v.t ? v.t.substring(5,7) : 'Unbekannt';
@@ -5823,7 +6337,8 @@ def create_stops_map(conn: sqlite3.Connection, usernames: bool | str | list = Tr
 
 def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | str | list = True, start_date: str = '',
                     end_date: str = '', log_callback=None, lite_version: bool = False,
-                    creator_username: str | None = None) -> str | None:
+                    creator_username: str | None = None, progress_callback=None,
+                    check_stop_callback=None) -> str | None:
     if usernames is True:
         usernames = pd.read_sql('SELECT username FROM users', conn)['username'].tolist()
     elif isinstance(usernames, str):
@@ -5923,7 +6438,12 @@ def create_polyline(conn: sqlite3.Connection, api_token: str, usernames: bool | 
 
     missing_ids = list(all_relevant_ids - set(existing_geometries.keys()))
     if missing_ids:
-        new_polylines = fetch_polylines(conn, api_token, missing_ids, log_callback=log_callback)
+        new_polylines = fetch_polylines(
+            conn, api_token, missing_ids,
+            log_callback=log_callback,
+            progress_callback=progress_callback,
+            check_stop_callback=check_stop_callback
+        )
         for sid in missing_ids:
             existing_geometries[sid] = new_polylines.get(sid, "")
 
@@ -6625,18 +7145,27 @@ def create_timeline(conn: sqlite3.Connection, usernames: list[str], start_date: 
             "title": f"Tatsächliche Fahrt: {row['originName']} ➔ {row['destName']}<br>Linie: {row['lineName']}<br>Abfahrt: {dep_str} ({dep_delay_str})<br>Ankunft: {arr_str} ({arr_delay_str})"
         })
 
-    # Start- und Endzeit für die Ansicht ermitteln (automatisch bei neuesten Fahrten starten)
+    # Start- und Endzeit für die Ansicht ermitteln (automatisch bei neuesten aktuellen/vergangenen Fahrten starten)
     min_time = min(df['departurePlanned'].min(), df['departureFinal'].min())
     max_time = max(df['arrivalPlanned'].max(), df['arrivalFinal'].max())
-    total_span_sec = (max_time - min_time).total_seconds()
+
+    now_berlin = pd.Timestamp.now(tz='Europe/Berlin')
+    past_or_current_df = df[(df['departureFinal'] <= now_berlin) | (df['departurePlanned'] <= now_berlin)]
+    if not past_or_current_df.empty:
+        anchor_max_time = max(past_or_current_df['arrivalPlanned'].max(), past_or_current_df['arrivalFinal'].max())
+        anchor_max_time = min(anchor_max_time, now_berlin + pd.Timedelta(hours=6))
+    else:
+        anchor_max_time = max_time
+
+    total_span_sec = (anchor_max_time - min_time).total_seconds()
 
     if total_span_sec <= 2 * 86400:
         window_start = min_time - pd.Timedelta(hours=2)
-        window_end = max_time + pd.Timedelta(hours=3)
+        window_end = anchor_max_time + pd.Timedelta(hours=3)
     else:
-        # Standard: Die letzten 48 Stunden der Fahrten anzeigen, passend herausgezoomt
-        window_start = max_time - pd.Timedelta(hours=48)
-        window_end = max_time + pd.Timedelta(hours=4)
+        # Standard: Die letzten 48 Stunden der aktuellen/vergangenen Fahrten anzeigen, passend herausgezoomt
+        window_start = anchor_max_time - pd.Timedelta(hours=48)
+        window_end = anchor_max_time + pd.Timedelta(hours=4)
 
     min_iso = (min_time - pd.Timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%S')
     max_iso = (max_time + pd.Timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%S')

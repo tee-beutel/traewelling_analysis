@@ -16,7 +16,7 @@ import hashlib
 import urllib.parse
 from collections import OrderedDict
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from flask import Flask, request, session, redirect, url_for, render_template, send_from_directory, abort, jsonify, render_template_string, make_response
 import traewelling_analysis as ta
@@ -348,6 +348,68 @@ def run_generation_task(task_id, creator, api_token, selected_users, start_date,
                 (len(selected_users) == 1 and (options.get('gen_map') or options.get('gen_stop_map') or options.get('gen_timeline')))
             )
 
+            planned_exports = 0
+            if needs_individual_loop:
+                for _u in selected_users:
+                    if options.get('gen_excel'): planned_exports += 1
+                    if options.get('gen_time'): planned_exports += 1
+                    if options.get('gen_map') and len(selected_users) == 1: planned_exports += 1
+                    if options.get('gen_stop_map') and len(selected_users) == 1: planned_exports += 1
+                    if options.get('gen_timeline') and len(selected_users) == 1: planned_exports += 1
+                    if options.get('gen_delay'): planned_exports += 1
+            if len(selected_users) > 1:
+                if options.get('gen_shared_excel'): planned_exports += 1
+                if options.get('gen_map'): planned_exports += 1
+                if options.get('gen_stop_map'): planned_exports += 1
+                if options.get('gen_timeline'): planned_exports += 1
+            completed_exports = 0
+
+            def update_export_progress(detail_msg, step_title='Erstelle Auswertungen'):
+                if task_id not in TASKS:
+                    return
+                prog = TASKS[task_id].get('progress') or {}
+                exp_tot = max(1, planned_exports)
+                exp_pct = round((completed_exports / float(exp_tot)) * 100)
+                prog['step_index'] = prog.get('step_index') or 3
+                prog['step_count'] = prog.get('step_count') or 3
+                prog['step_name'] = step_title
+                prog['step_current'] = min(completed_exports, exp_tot)
+                prog['step_total'] = exp_tot
+                prog['step_percent'] = exp_pct
+                prog['step_detail'] = detail_msg
+                prog['overall_percent'] = max(int(prog.get('overall_percent') or 0), min(99, exp_pct))
+                TASKS[task_id]['progress'] = prog
+
+            def make_polyline_progress_cb(user_idx_1based, current_user_label):
+                def _on_poly(p):
+                    check_stop()
+                    if task_id not in TASKS:
+                        return
+                    prog = TASKS[task_id].get('progress') or {}
+                    rem_val = p.get('rate_limit_remaining', prog.get('rate_limit_remaining', 60))
+                    max_limit = p.get('rate_limit_max', max(500, int(rem_val)))
+                    prog.update({
+                        'user_index': user_idx_1based,
+                        'user_total': total,
+                        'current_user': current_user_label,
+                        'step_index': prog.get('step_index') or 3,
+                        'step_count': prog.get('step_count') or 3,
+                        'step_name': p.get('step_name', 'Polylines herunterladen'),
+                        'step_current': p.get('step_current', 0),
+                        'step_total': p.get('step_total', 0),
+                        'step_percent': p.get('step_percent', 0),
+                        'step_detail': p.get('step_detail', ''),
+                        'rate_limit_remaining': rem_val,
+                        'rate_limit_max': max_limit,
+                        'rate_limit_waiting': p.get('rate_limit_waiting', False),
+                        'rate_limit_sleep_remaining': p.get('rate_limit_sleep_remaining', 0),
+                        'eta_seconds': p.get('eta_seconds'),
+                        'eta_based_on_history': p.get('eta_based_on_history', False),
+                        'eta_sample_count': p.get('eta_sample_count', 0)
+                    })
+                    TASKS[task_id]['progress'] = prog
+                return _on_poly
+
             if needs_individual_loop:
                 for idx, user in enumerate(selected_users):
                     log(f'\n--- 👤 Platz {idx+1} von {total}: Verarbeite Account {user} ---')
@@ -364,10 +426,11 @@ def run_generation_task(task_id, creator, api_token, selected_users, start_date,
                         s_curr = p.get('step_current', 0)
                         s_tot = p.get('step_total', 0)
                         s_idx = p.get('step_index', 0)
+                        step_count = max(1, int(p.get('step_count', 3)))
                         s_pct = p.get('step_percent')
                         if s_pct is None:
                             s_pct = round((s_curr / s_tot) * 100) if s_tot > 0 else (min(90, s_curr * 15) if s_idx == 1 else 100)
-                        overall_pct = round((((idx) * 4 + (s_idx - 1) + (s_pct / 100.0)) / (total * 4)) * 100)
+                        overall_pct = round((((idx) * step_count + (s_idx - 1) + (s_pct / 100.0)) / (total * step_count)) * 100)
                         overall_pct = max(0, min(100, overall_pct))
 
                         rem_val = p.get('rate_limit_remaining', 500)
@@ -377,6 +440,7 @@ def run_generation_task(task_id, creator, api_token, selected_users, start_date,
                             'user_total': total,
                             'current_user': user,
                             'step_index': s_idx,
+                            'step_count': step_count,
                             'step_name': p.get('step_name', ''),
                             'overall_percent': overall_pct,
                             'step_current': s_curr,
@@ -415,55 +479,83 @@ def run_generation_task(task_id, creator, api_token, selected_users, start_date,
 
                         if options['gen_excel']:
                             check_stop()
+                            update_export_progress(f'Erstelle Excel-Fahrtenbuch für @{user}...')
                             log(f'Erstelle Excel-Fahrtenbuch für {user}...')
                             excel_filename = ta.create_user_excel_file(conn, user, start_date=start_date, end_date=end_date, create_picture=options['gen_time'], custom_settings=user_excel_settings, creator_username=creator)
                             check_stop()
+                            completed_exports += 1
                             add_live_file(excel_filename, "user")
+                            update_export_progress(f'Excel-Fahrtenbuch für @{user} erstellt.')
                             log(f'   📄 {excel_filename} steht jetzt zum Download bereit!')
 
                         if options['gen_time']:
                             check_stop()
+                            update_export_progress(f'Erstelle Tageszeiten-Grafiken für @{user}...')
                             log(f'Erstelle Tageszeiten-Grafiken für {user}...')
                             for grouping in ['time_of_day', 'weekday', 'month', 'month_year', 'date', 'year']:
                                 img_filename = ta.create_ganglinie_plot(username=user, grouping_type=grouping, conn=conn, start_date=start_date, end_date=end_date, creator_username=creator)
                                 if img_filename:
                                     check_stop()
                                     add_live_file(img_filename, "gang_linien")
+                            completed_exports += 1
+                            update_export_progress(f'Tageszeiten-Grafiken für @{user} erstellt.')
 
                         if options['gen_map'] and len(selected_users) == 1:
                             check_stop()
+                            update_export_progress(f'Erstelle interaktive Streckenkarte für @{user}...')
                             log(f'Erstelle interaktive Streckenkarte für {user}...')
-                            map_filename = ta.create_polyline(conn, api_token, usernames=[user], start_date=start_date, end_date=end_date, log_callback=log, lite_version=options['gen_map_lite'], creator_username=creator)
+                            map_filename = ta.create_polyline(
+                                conn, api_token, usernames=[user], start_date=start_date, end_date=end_date,
+                                log_callback=log, lite_version=options['gen_map_lite'], creator_username=creator,
+                                progress_callback=make_polyline_progress_cb(idx + 1, user),
+                                check_stop_callback=check_stop
+                            )
+                            completed_exports += 1
                             if map_filename:
                                 check_stop()
                                 add_live_file(map_filename, "polylines")
+                                update_export_progress(f'Streckenkarte für @{user} erstellt.')
                                 log(f'   🗺️ {map_filename} steht jetzt zur Ansicht bereit!')
                                 
                         if options['gen_stop_map'] and len(selected_users) == 1:
                             check_stop()
+                            update_export_progress(f'Erstelle Haltestellenkarte für @{user}...')
                             log(f'Erstelle interaktive Haltestellenkarte für {user}...')
-                            stop_map_filename = ta.create_stops_map(conn, usernames=[user], start_date=start_date, end_date=end_date, log_callback=log, lite_version=options['gen_stop_map_lite'], creator_username=creator)
+                            stop_map_filename = ta.create_stops_map(
+                                conn, usernames=[user], start_date=start_date, end_date=end_date,
+                                log_callback=log, lite_version=options['gen_stop_map_lite'],
+                                creator_username=creator,
+                                include_inter=bool(options.get('gen_stop_map_include_inter', False))
+                            )
+                            completed_exports += 1
                             if stop_map_filename:
                                 check_stop()
                                 add_live_file(stop_map_filename, "polylines")
+                                update_export_progress(f'Haltestellenkarte für @{user} erstellt.')
                                 log(f'   📍 {stop_map_filename} steht jetzt zur Ansicht bereit!')
 
                         if options.get('gen_timeline') and len(selected_users) == 1:
                             check_stop()
+                            update_export_progress(f'Erstelle Timeline für @{user}...')
                             log(f'Erstelle interaktive Timeline für {user}...')
                             timeline_filename = ta.create_timeline(conn, usernames=[user], start_date=start_date, end_date=end_date, log_callback=log, creator_username=creator)
+                            completed_exports += 1
                             if timeline_filename:
                                 check_stop()
                                 add_live_file(timeline_filename, "timelines")
+                                update_export_progress(f'Timeline für @{user} erstellt.')
                                 log(f'   ⏱️ {timeline_filename} steht jetzt zur Ansicht bereit!')
 
                         if options['gen_delay']:
                             check_stop()
+                            update_export_progress(f'Erstelle Verspätungs-Graphen für @{user}...')
                             log(f'Erstelle Verspätungs-Graphen für {user}...')
                             delay_filenames = ta.create_verspaetungs_verteilungen_plot(user, conn=conn, start_date=start_date, end_date=end_date, creator_username=creator)
                             for d_file in (delay_filenames or []):
                                 check_stop()
                                 add_live_file(d_file, "verspaetungs_plots")
+                            completed_exports += 1
+                            update_export_progress(f'Verspätungs-Graphen für @{user} erstellt.')
                     else:
                         log(f'⚠️ Keine passenden Fahrten für {user} im angegebenen Zeitraum gefunden.')
             else:
@@ -474,38 +566,60 @@ def run_generation_task(task_id, creator, api_token, selected_users, start_date,
 
                 if options.get('gen_shared_excel'):
                     check_stop()
+                    update_export_progress('Erstelle gemeinsames Team-Excel-Dashboard...', step_title='Team-Auswertungen')
                     log('Erstelle gemeinsames Excel-Dashboard...')
                     shared_excel = ta.create_shared_excel_file(conn=conn, usernames=selected_users, start_date=start_date, end_date=end_date, custom_settings=user_excel_settings, creator_username=creator)
+                    completed_exports += 1
                     if shared_excel:
                         check_stop()
                         add_live_file(shared_excel, "shared")
+                        update_export_progress('Team-Excel-Dashboard erstellt.', step_title='Team-Auswertungen')
                         log(f'   📊 {shared_excel} steht jetzt zum Download bereit!')
 
                 if options['gen_map']:
                     check_stop()
+                    update_export_progress('Erstelle gemeinsame Streckenkarte...', step_title='Team-Auswertungen')
                     log('Erstelle gemeinsame interaktive Streckenkarte...')
-                    shared_map = ta.create_polyline(conn, api_token, usernames=selected_users, start_date=start_date, end_date=end_date, log_callback=log, lite_version=options['gen_map_lite'], creator_username=creator)
+                    shared_map = ta.create_polyline(
+                        conn, api_token, usernames=selected_users, start_date=start_date, end_date=end_date,
+                        log_callback=log, lite_version=options['gen_map_lite'], creator_username=creator,
+                        progress_callback=make_polyline_progress_cb(total, f'{total} User (Team)'),
+                        check_stop_callback=check_stop
+                    )
+                    completed_exports += 1
                     if shared_map:
                         check_stop()
                         add_live_file(shared_map, "polylines")
+                        update_export_progress('Gemeinsame Streckenkarte erstellt.', step_title='Team-Auswertungen')
                         log(f'   🗺️ {shared_map} steht jetzt zur Ansicht bereit!')
                         
                 if options['gen_stop_map']:
                     check_stop()
+                    update_export_progress('Erstelle gemeinsame Haltestellenkarte...', step_title='Team-Auswertungen')
                     log('Erstelle gemeinsame interaktive Haltestellenkarte...')
-                    shared_stop_map = ta.create_stops_map(conn, usernames=selected_users, start_date=start_date, end_date=end_date, log_callback=log, lite_version=options['gen_stop_map_lite'], creator_username=creator)
+                    shared_stop_map = ta.create_stops_map(
+                        conn, usernames=selected_users, start_date=start_date, end_date=end_date,
+                        log_callback=log, lite_version=options['gen_stop_map_lite'],
+                        creator_username=creator,
+                        include_inter=bool(options.get('gen_stop_map_include_inter', False))
+                    )
+                    completed_exports += 1
                     if shared_stop_map:
                         check_stop()
                         add_live_file(shared_stop_map, "polylines")
+                        update_export_progress('Gemeinsame Haltestellenkarte erstellt.', step_title='Team-Auswertungen')
                         log(f'   📍 {shared_stop_map} steht jetzt zur Ansicht bereit!')
 
                 if options.get('gen_timeline'):
                     check_stop()
+                    update_export_progress('Erstelle gemeinsame Timeline...', step_title='Team-Auswertungen')
                     log('Erstelle gemeinsame interaktive Timeline...')
                     timeline_filename = ta.create_timeline(conn, usernames=selected_users, start_date=start_date, end_date=end_date, log_callback=log, creator_username=creator)
+                    completed_exports += 1
                     if timeline_filename:
                         check_stop()
                         add_live_file(timeline_filename, "timelines")
+                        update_export_progress('Gemeinsame Timeline erstellt.', step_title='Team-Auswertungen')
                         log(f'   ⏱️ {timeline_filename} steht jetzt zur Ansicht bereit!')
 
             log('\n✅ Alle Auswertungen erfolgreich abgeschlossen!')
@@ -545,6 +659,35 @@ def run_debug_task(task_id, username, fix_type):
         if task_id in TASKS:
             TASKS[task_id]['logs'].append(msg)
 
+    def update_debug_progress(step_name, curr, tot, detail):
+        if task_id not in TASKS:
+            return
+        pct = round((curr / float(tot)) * 100) if tot > 0 else 100
+        try:
+            rem_val = int(ta.get_remaining())
+        except Exception:
+            rem_val = 60
+        TASKS[task_id]['progress'] = {
+            'user_index': 1,
+            'user_total': 1,
+            'current_user': username,
+            'step_index': 1,
+            'step_count': 1,
+            'step_name': step_name,
+            'overall_percent': max(0, min(100, pct)),
+            'step_current': curr,
+            'step_total': tot,
+            'step_percent': max(0, min(100, pct)),
+            'step_detail': detail,
+            'rate_limit_remaining': rem_val,
+            'rate_limit_max': max(500, rem_val),
+            'rate_limit_waiting': False,
+            'rate_limit_sleep_remaining': 0,
+            'eta_seconds': None,
+            'eta_based_on_history': False,
+            'eta_sample_count': 0
+        }
+
     conn = None
     try:
         conn = ta.init_db()
@@ -565,6 +708,7 @@ def run_debug_task(task_id, username, fix_type):
             stops_to_fix = cursor.fetchall()
             total = len(stops_to_fix)
             log(f"📋 {total} unvollständige Haltestellen gefunden.")
+            update_debug_progress('Haltestellen reparieren', 0, total, f"{total} unvollständige Haltestellen gefunden.")
 
             for idx, row_stop in enumerate(stops_to_fix, 1):
                 if TASKS[task_id].get('stop_requested', False):
@@ -578,8 +722,10 @@ def run_debug_task(task_id, username, fix_type):
                     conn.commit()
                     log(f"[{idx}/{total}] Lade Haltestelle '{stop_name or stop_id}' (ID: {stop_id}) neu...")
                     ta.get_or_fetch_stop_info(conn, api_token, stop_id, stop_name)
+                update_debug_progress('Haltestellen reparieren', idx, total, f"[{idx}/{total}] {stop_name or stop_id}")
 
             log("✅ Alle unvollständigen Haltestellen wurden nachgeladen.")
+            update_debug_progress('Abgeschlossen', total, total, "✅ Alle unvollständigen Haltestellen wurden nachgeladen.")
 
         elif fix_type == 'orphaned':
             log("🔍 Suche nach Fahrten mit fehlenden Haltestellen...")
@@ -591,6 +737,7 @@ def run_debug_task(task_id, username, fix_type):
             journeys_to_fix = [r[0] for r in cursor.fetchall()]
             total = len(journeys_to_fix)
             log(f"📋 {total} betroffene Fahrten gefunden.")
+            update_debug_progress('Fahrten neu laden', 0, total, f"{total} betroffene Fahrten gefunden.")
 
             for idx, status_id in enumerate(journeys_to_fix, 1):
                 if TASKS[task_id].get('stop_requested', False):
@@ -599,8 +746,10 @@ def run_debug_task(task_id, username, fix_type):
                     return
                 log(f"[{idx}/{total}] Lade Fahrt {status_id} neu...")
                 ta.reload_single_status(conn, api_token, status_id)
+                update_debug_progress('Fahrten neu laden', idx, total, f"[{idx}/{total}] Fahrt #{status_id}")
 
             log("✅ Alle betroffenen Fahrten wurden neu geladen.")
+            update_debug_progress('Abgeschlossen', total, total, "✅ Alle betroffenen Fahrten wurden neu geladen.")
 
         else:
             log(f"⚠️ Unbekannter fix_type: {fix_type}")
@@ -623,6 +772,171 @@ def run_debug_task(task_id, username, fix_type):
                 conn.close()
             except Exception:
                 pass
+
+
+def run_polyline_download_task(task_id, creator, api_token, missing_ids):
+    """Hintergrund-Worker für den asynchronen Polyline-Download in der interaktiven Streckenkarte."""
+    def check_stop():
+        if TASKS.get(task_id, {}).get('stop_requested', False):
+            raise StopTaskException("⚠️ Polyline-Download wurde vom Benutzer gestoppt.")
+
+    def log(msg, replace=False, ignore_stop=False):
+        if not ignore_stop:
+            check_stop()
+        if task_id not in TASKS:
+            return
+        if replace and len(TASKS[task_id]['logs']) > 0:
+            TASKS[task_id]['logs'][-1] = msg
+        else:
+            TASKS[task_id]['logs'].append(msg)
+
+    user_lock = get_user_download_lock(creator)
+
+    while not user_lock.acquire(blocking=False):
+        if TASKS.get(task_id, {}).get('stop_requested', False):
+            TASKS[task_id]['status'] = 'stopped'
+            TASKS[task_id]['logs'].append("⚠️ Polyline-Download gestoppt.")
+            return
+        log(f"⏳ Warte auf Abschluss des vorherigen Downloads für @{creator}...", replace=True)
+        time.sleep(0.5)
+
+    with queue_lock:
+        WAITING_QUEUE.append(task_id)
+
+    while True:
+        with queue_lock:
+            if WAITING_QUEUE and WAITING_QUEUE[0] == task_id:
+                break
+            pos = WAITING_QUEUE.index(task_id) if task_id in WAITING_QUEUE else 0
+            total_waiting = len(WAITING_QUEUE) - 1
+
+        if TASKS.get(task_id, {}).get('stop_requested', False):
+            with queue_lock:
+                if task_id in WAITING_QUEUE:
+                    WAITING_QUEUE.remove(task_id)
+            user_lock.release()
+            TASKS[task_id]['status'] = 'stopped'
+            TASKS[task_id]['logs'].append("⚠️ Polyline-Download in der Warteschlange gestoppt.")
+            return
+
+        log(f"⏳ Warteschlange: Platz {pos} von {total_waiting} wartenden Prozessen...", replace=True)
+        time.sleep(1)
+
+    conn = None
+    with generation_lock:
+        try:
+            conn = ta.init_db()
+            api_token = ta.get_valid_access_token(conn, creator, min_validity_sec=1800) or api_token
+            ta.set_auth_user(creator)
+
+            # Nochmals filtern, falls ein vorheriger Job IDs bereits nachgeladen hat
+            cur = conn.cursor()
+            existing_db_ids = set()
+            for i in range(0, len(missing_ids), 900):
+                chunk = missing_ids[i:i + 900]
+                ph = ','.join(['?'] * len(chunk))
+                cur.execute(f"SELECT statusId FROM polylines WHERE statusId IN ({ph})", chunk)
+                existing_db_ids.update(int(r[0]) for r in cur.fetchall())
+            actual_missing = [sid for sid in missing_ids if sid not in existing_db_ids]
+
+            total = len(actual_missing)
+            if total == 0:
+                TASKS[task_id]['status'] = 'completed'
+                prog = TASKS[task_id].get('progress') or {}
+                prog['overall_percent'] = 100
+                prog['step_percent'] = 100
+                prog['step_current'] = 0
+                prog['step_total'] = 0
+                prog['eta_seconds'] = 0
+                prog['step_detail'] = 'Alle Streckenverläufe bereits vorhanden.'
+                TASKS[task_id]['progress'] = prog
+                return
+
+            def on_poly_progress(p):
+                check_stop()
+                if task_id not in TASKS:
+                    return
+                step_pct = int(p.get('step_percent', 0))
+                rem_val = p.get('rate_limit_remaining', 60)
+                max_limit = p.get('rate_limit_max', max(500, int(rem_val)))
+                TASKS[task_id]['progress'] = {
+                    'user_index': 1,
+                    'user_total': len(TASKS[task_id].get('target_users') or [creator]),
+                    'current_user': (TASKS[task_id].get('target_users') or [creator])[0],
+                    'step_index': 1,
+                    'step_count': 1,
+                    'step_name': p.get('step_name', 'Polylines herunterladen'),
+                    'overall_percent': max(0, min(100, step_pct)),
+                    'step_current': p.get('step_current', 0),
+                    'step_total': p.get('step_total', total),
+                    'step_percent': max(0, min(100, step_pct)),
+                    'step_detail': p.get('step_detail', ''),
+                    'rate_limit_remaining': rem_val,
+                    'rate_limit_max': max_limit,
+                    'rate_limit_waiting': p.get('rate_limit_waiting', False),
+                    'rate_limit_sleep_remaining': p.get('rate_limit_sleep_remaining', 0),
+                    'eta_seconds': p.get('eta_seconds'),
+                    'eta_based_on_history': p.get('eta_based_on_history', False),
+                    'eta_sample_count': p.get('eta_sample_count', 0)
+                }
+
+            def on_batch(batch_geom):
+                for sid_k, g_str in (batch_geom or {}).items():
+                    try:
+                        sid_int = int(sid_k)
+                    except (TypeError, ValueError):
+                        continue
+                    enc = ta.encode_geojson_geometry(g_str) if g_str else []
+                    _set_cached_encoded_polyline(sid_int, enc)
+
+            ta.fetch_polylines(
+                conn,
+                api_token,
+                actual_missing,
+                log_callback=log,
+                progress_callback=on_poly_progress,
+                check_stop_callback=check_stop,
+                batch_callback=on_batch
+            )
+
+            TASKS[task_id]['status'] = 'completed'
+            prog = TASKS[task_id].get('progress') or {}
+            prog['overall_percent'] = 100
+            prog['step_percent'] = 100
+            prog['step_current'] = total
+            prog['step_total'] = total
+            prog['step_detail'] = f'{total} / {total} Streckenverläufe geladen.'
+            prog['eta_seconds'] = 0
+            prog['rate_limit_waiting'] = False
+            prog['rate_limit_sleep_remaining'] = 0
+            TASKS[task_id]['progress'] = prog
+
+        except StopTaskException as e:
+            log(f'\n{str(e)}', ignore_stop=True)
+            if task_id in TASKS:
+                TASKS[task_id]['status'] = 'stopped'
+        except Exception as e:
+            tb_str = traceback.format_exc()
+            ta.log_error(
+                username=creator,
+                error=e,
+                traceback_str=tb_str,
+                context=f"run_polyline_download_task (task_id: {task_id})"
+            )
+            log(f'❌ Fehler beim Polyline-Download: {str(e)}', ignore_stop=True)
+            if task_id in TASKS:
+                TASKS[task_id]['status'] = 'error'
+        finally:
+            ta.clear_user_context()
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            with queue_lock:
+                if task_id in WAITING_QUEUE:
+                    WAITING_QUEUE.remove(task_id)
+            user_lock.release()
 
 
 # ==========================================
@@ -919,6 +1233,7 @@ def start_generation():
         'gen_map_lite': request.form.get('gen_map_lite') == 'on',
         'gen_stop_map': request.form.get('gen_stop_map') == 'on',
         'gen_stop_map_lite': request.form.get('gen_stop_map_lite') == 'on',
+        'gen_stop_map_include_inter': request.form.get('gen_stop_map_include_inter') == 'on',
         'gen_delay': request.form.get('gen_delay') == 'on'
     }
 
@@ -939,6 +1254,7 @@ def start_generation():
         'creator': username,
         'type': 'Auswertung',
         'source': source,
+        'options': options,
         'target_users': selected_users,
         'created_at': datetime.now().strftime('%H:%M:%S'),
         'progress': {
@@ -1059,12 +1375,22 @@ def get_active_task():
     if 'username' not in session:
         return jsonify({'active': False})
     username = session['username']
+    req_source = (request.args.get('source') or '').strip()
+    include_all = request.args.get('include_all') == '1'
 
     with queue_lock:
         queue_snapshot = list(WAITING_QUEUE)
 
     for tid, tinfo in reversed(list(TASKS.items())):
         if tinfo.get('creator') == username and tinfo.get('status') in ('running', 'waiting'):
+            tsource = tinfo.get('source', 'dashboard')
+            if req_source:
+                if tsource != req_source:
+                    continue
+            elif not include_all:
+                if tsource == 'polyline_map':
+                    continue
+
             is_in_queue = tid in queue_snapshot
             is_waiting = is_in_queue and (len(queue_snapshot) > 0 and queue_snapshot[0] != tid)
             queue_pos = queue_snapshot.index(tid) if is_in_queue else 0
@@ -1181,6 +1507,25 @@ def handle_file(action, folder, filename):
     filepath = os.path.join(directory, safe_filename)
     
     if not os.path.exists(filepath): abort(404)
+    return send_from_directory(directory, safe_filename, as_attachment=(action == 'download'))
+
+
+@app.route('/debug/files/<owner>/<action>/<folder>/<filename>')
+def handle_debug_file(owner, action, folder, filename):
+    if 'username' not in session:
+        abort(401)
+    if not is_admin_user(session['username']):
+        abort(403)
+
+    safe_owner = os.path.basename(owner)
+    safe_folder = os.path.basename(folder)
+    safe_filename = os.path.basename(filename)
+
+    directory = os.path.join(os.getcwd(), 'finished_exports', safe_owner, safe_folder)
+    filepath = os.path.join(directory, safe_filename)
+
+    if not os.path.exists(filepath):
+        abort(404)
     return send_from_directory(directory, safe_filename, as_attachment=(action == 'download'))
 
 
@@ -1381,12 +1726,14 @@ def debug_queue():
     with queue_lock:
         current_queue = list(WAITING_QUEUE)
 
+    total_waiting = max(0, len(current_queue) - 1)
     tasks_info = []
     # Alle Tasks anzeigen, neueste zuerst
     for tid, tinfo in reversed(list(TASKS.items())):
-        is_waiting = tid in current_queue
-        q_pos = (current_queue.index(tid) + 1) if is_waiting else None
-        
+        is_in_queue = tid in current_queue
+        is_waiting = bool(is_in_queue and len(current_queue) > 0 and current_queue[0] != tid)
+        q_pos = current_queue.index(tid) if is_waiting else 0
+
         status = tinfo.get('status', 'running')
         if is_waiting and status == 'running':
             status = 'waiting'
@@ -1395,10 +1742,15 @@ def debug_queue():
             'task_id': tid,
             'creator': tinfo.get('creator', 'Unbekannt'),
             'type': tinfo.get('type', 'Auswertung'),
+            'source': tinfo.get('source', 'dashboard'),
             'target_users': tinfo.get('target_users', []),
             'created_at': tinfo.get('created_at', ''),
+            'is_waiting': is_waiting,
             'queue_pos': q_pos,
+            'total_waiting': total_waiting,
             'status': status,
+            'progress': tinfo.get('progress'),
+            'new_files': list(tinfo.get('new_files', [])),
             'latest_log': tinfo['logs'][-1] if tinfo.get('logs') else ''
         })
 
@@ -1421,8 +1773,29 @@ def debug_run_fix():
         'stop_requested': False,
         'creator': username,
         'type': f'Debug ({fix_type})',
+        'source': 'debug',
         'target_users': [username],
-        'created_at': datetime.now().strftime('%H:%M:%S')
+        'created_at': datetime.now().strftime('%H:%M:%S'),
+        'progress': {
+            'step_count': 1,
+            'user_index': 1,
+            'user_total': 1,
+            'current_user': username,
+            'step_index': 1,
+            'step_name': f'Debug ({fix_type})',
+            'overall_percent': 0,
+            'step_current': 0,
+            'step_total': 0,
+            'step_percent': 0,
+            'step_detail': 'Warte auf Start...',
+            'rate_limit_remaining': 500,
+            'rate_limit_max': 500,
+            'rate_limit_waiting': False,
+            'rate_limit_sleep_remaining': 0,
+            'eta_seconds': None,
+            'eta_based_on_history': False,
+            'eta_sample_count': 0
+        }
     }
 
     thread = threading.Thread(target=run_debug_task, args=(task_id, username, fix_type))
@@ -1852,6 +2225,7 @@ def api_interactive_query():
         ta.set_followers_users(followers)
 
         stype = sheet_cfg.get('type', 'grouped')
+        include_inter_cfg = bool(sheet_cfg.get('include_inter', False))
         use_index = bool(sheet_cfg.get('index', stype in ('stops', 'stops_via', 'geo')))
         target_user = users if len(users) > 1 else (users[0] if users else creator)
         kwargs = dict(conn=conn, username=target_user, start_date=start_date, end_date=end_date)
@@ -1874,7 +2248,7 @@ def api_interactive_query():
             elif stype == 'stops_via':
                 df = ta.create_user_stops_dataframe_with_inter(**kwargs)
             elif stype == 'extended_stats':
-                df = ta.create_user_extended_stats(**kwargs)
+                df = ta.create_user_extended_stats(**kwargs, include_inter=include_inter_cfg)
             elif stype == 'grouped':
                 args = [a for a in sheet_cfg.get('args', ['category']) if a] or ['category']
                 group_args = list(dict.fromkeys(args))
@@ -1894,7 +2268,7 @@ def api_interactive_query():
                 df = ta.create_temporal_stats_dataframe(t_base, grouping_type=g_type, username=target_user if isinstance(target_user, str) else '_'.join(target_user))
             elif stype == 'geo':
                 g_col = sheet_cfg.get('geo_column', 'countryName')
-                df = ta.create_geo_dataframe(conn, target_user, g_col, start_date, end_date)
+                df = ta.create_geo_dataframe(conn, target_user, g_col, start_date, end_date, include_inter=include_inter_cfg)
             elif stype == 'shared_meta':
                 df = ta.create_shared_meta_dataframe(conn, users, start_date, end_date)
             elif stype == 'shared_stats':
@@ -2119,14 +2493,32 @@ def api_interactive_filter_values():
                             pass
                 results = [{'value': val, 'label': val, 'count': cnt} for val, cnt in stop_counter.most_common(60)]
 
-            elif col.startswith('geo_'):
-                g_col = col.replace('geo_', '')
+            elif col.startswith('geo_via_') or col.startswith('geo_'):
+                is_via_geo = col.startswith('geo_via_')
+                g_col = col[len('geo_via_'):] if is_via_geo else col[len('geo_'):]
                 if g_col in ta.AVAILABLE_GEO_COLUMNS:
                     like_sql = ""
-                    q_params = list(base_params) + list(base_params)
+                    q_params = list(base_params) * (3 if is_via_geo else 2)
                     if search_q:
                         like_sql = " WHERE val LIKE ?"
                         q_params.append(f"%{search_q}%")
+
+                    via_union = ""
+                    if is_via_geo:
+                        via_union = f"""
+                            UNION ALL
+                            SELECT s_via.{g_col} AS val
+                            FROM journeys j
+                            JOIN trip_stopovers ts ON j.tripId = ts.tripId
+                            JOIN stops s_via ON ts.stationId = s_via.id
+                            WHERE j.username IN ({placeholders}) {date_sql} {vis_sql}
+                              AND j.originStopIndex IS NOT NULL
+                              AND j.destinationStopIndex IS NOT NULL
+                              AND ts.stopIndex > j.originStopIndex
+                              AND ts.stopIndex < j.destinationStopIndex
+                              AND COALESCE(ts.cancelled, 0) = 0
+                              AND s_via.{g_col} IS NOT NULL AND s_via.{g_col} != ''
+                        """
 
                     cur.execute(f"""
                         SELECT val, COUNT(*) AS cnt FROM (
@@ -2139,6 +2531,7 @@ def api_interactive_filter_values():
                             FROM journeys j
                             JOIN stops destination ON j.destinationId = destination.id
                             WHERE j.username IN ({placeholders}) {date_sql} {vis_sql} AND destination.{g_col} IS NOT NULL AND destination.{g_col} != ''
+                            {via_union}
                         )
                         {like_sql}
                         GROUP BY val
@@ -2169,6 +2562,7 @@ def api_interactive_visual():
     end_date = (payload.get('end_date') or '').strip()
     filters = payload.get('filters') or []
     lite = bool(payload.get('lite_version', False))
+    include_inter = bool(payload.get('include_inter', False))
     g_type = payload.get('grouping_type', 'time_of_day')
 
     conn = ta.init_db()
@@ -2194,7 +2588,7 @@ def api_interactive_visual():
                 filename = ta.create_polyline(conn, api_token, usernames=users, start_date=start_date, end_date=end_date, lite_version=lite, creator_username=creator)
             elif vtype == 'stops_map':
                 folder = 'polylines'
-                filename = ta.create_stops_map(conn, usernames=users, start_date=start_date, end_date=end_date, lite_version=lite, creator_username=creator)
+                filename = ta.create_stops_map(conn, usernames=users, start_date=start_date, end_date=end_date, lite_version=lite, creator_username=creator, include_inter=include_inter)
             elif vtype == 'timeline':
                 folder = 'timelines'
                 filename = ta.create_timeline(conn, usernames=users, start_date=start_date, end_date=end_date, creator_username=creator)
@@ -2545,6 +2939,7 @@ def api_interactive_map_polyline_geoms():
     creator = session['username']
     payload = request.get_json(silent=True) or {}
     raw_ids = payload.get('status_ids') or []
+    db_only = bool(payload.get('db_only', False))
 
     req_ids = []
     seen = set()
@@ -2585,7 +2980,7 @@ def api_interactive_map_polyline_geoms():
                 db_geoms[int(sid)] = geom_str
 
         missing_in_db = [sid for sid in uncached if sid not in db_geoms]
-        if missing_in_db:
+        if missing_in_db and not db_only:
             with ta.user_auth_context_from_db(conn, creator):
                 api_token = ta.get_valid_access_token(conn, creator)
                 if api_token:
@@ -2594,11 +2989,13 @@ def api_interactive_map_polyline_geoms():
                         db_geoms[sid] = fetched.get(sid, "")
 
         for sid in uncached:
-            geom_str = db_geoms.get(sid, "")
-            encoded = ta.encode_geojson_geometry(geom_str) if geom_str else []
             if sid in db_geoms:
+                geom_str = db_geoms.get(sid, "")
+                encoded = ta.encode_geojson_geometry(geom_str) if geom_str else []
                 _set_cached_encoded_polyline(sid, encoded)
-            geoms_out[str(sid)] = encoded
+                geoms_out[str(sid)] = encoded
+            elif not db_only:
+                geoms_out[str(sid)] = []
 
         return jsonify({'geoms': geoms_out})
     except Exception as e:
@@ -2606,6 +3003,94 @@ def api_interactive_map_polyline_geoms():
         return jsonify({'error': str(e)}), 500
     finally:
         conn.close()
+
+
+@app.route('/api/interactive/map/start_polyline_download', methods=['POST'])
+def api_interactive_map_start_polyline_download():
+    if 'username' not in session:
+        return jsonify({'error': 'Nicht eingeloggt'}), 401
+    creator = session['username']
+    payload = request.get_json(silent=True) or {}
+
+    raw_ids = payload.get('status_ids') or []
+    clean_ids = []
+    seen = set()
+    for x in raw_ids:
+        try:
+            sid = int(x)
+            if sid not in seen:
+                seen.add(sid)
+                clean_ids.append(sid)
+        except (TypeError, ValueError):
+            continue
+
+    target_users = [str(u).strip() for u in (payload.get('users') or [creator]) if str(u).strip()]
+    if not target_users:
+        target_users = [creator]
+
+    if not clean_ids:
+        return jsonify({'already_complete': True})
+
+    conn = ta.init_db()
+    try:
+        cur = conn.cursor()
+        existing_ids = set()
+        for i in range(0, len(clean_ids), 900):
+            chunk = clean_ids[i:i + 900]
+            ph = ','.join(['?'] * len(chunk))
+            cur.execute(f"SELECT statusId FROM polylines WHERE statusId IN ({ph})", chunk)
+            existing_ids.update(int(r[0]) for r in cur.fetchall())
+
+        missing_ids = [sid for sid in clean_ids if sid not in existing_ids]
+        if not missing_ids:
+            return jsonify({'already_complete': True})
+
+        api_token = ta.get_valid_access_token(conn, creator, min_validity_sec=300)
+        if not api_token:
+            return jsonify({'error': 'Kein gültiges API-Token vorhanden.'}), 401
+    finally:
+        conn.close()
+
+    task_id = str(uuid.uuid4())
+    total = len(missing_ids)
+    TASKS[task_id] = {
+        'status': 'running',
+        'logs': [f'Starte Polyline-Download für {total} Strecken...'],
+        'new_files': [],
+        'status_snippets': [],
+        'stop_requested': False,
+        'creator': creator,
+        'type': 'Polyline-Download',
+        'source': 'polyline_map',
+        'target_users': target_users,
+        'created_at': datetime.now().strftime('%H:%M:%S'),
+        'progress': {
+            'user_index': 1,
+            'user_total': len(target_users),
+            'current_user': target_users[0],
+            'step_index': 1,
+            'step_count': 1,
+            'step_name': 'Polylines herunterladen',
+            'overall_percent': 0,
+            'step_current': 0,
+            'step_total': total,
+            'step_percent': 0,
+            'step_detail': f'Warte auf Start ({total} Strecken)...',
+            'rate_limit_remaining': 500,
+            'rate_limit_max': 500,
+            'rate_limit_waiting': False,
+            'rate_limit_sleep_remaining': 0,
+            'eta_seconds': None,
+            'eta_based_on_history': False,
+            'eta_sample_count': 0
+        }
+    }
+
+    thread = threading.Thread(target=run_polyline_download_task, args=(task_id, creator, api_token, missing_ids))
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({'already_complete': False, 'task_id': task_id, 'missing_count': total})
 
 
 @app.route('/api/interactive/map/stops_data', methods=['POST'])
@@ -2621,6 +3106,7 @@ def api_interactive_map_stops_data():
     start_date = (payload.get('start_date') or '').strip()
     end_date = (payload.get('end_date') or '').strip()
     filters = payload.get('filters') or []
+    include_inter = bool(payload.get('include_inter', False))
 
     conn = ta.init_db()
     try:
@@ -2638,42 +3124,69 @@ def api_interactive_map_stops_data():
                 base_params = list(users)
                 d_sql = ""
                 if start_date:
-                    d_sql += " AND arrivalFinal > ?"
+                    d_sql += " AND j.arrivalFinal > ?"
                     base_params.append(start_date)
                 if end_date:
                     e_str = end_date + 'T23:59:59' if len(end_date) == 10 else end_date
-                    d_sql += " AND departureFinal < ?"
+                    d_sql += " AND j.departureFinal < ?"
                     base_params.append(e_str)
 
-                vis_sql = ta.get_shared_visibility_query()
+                vis_sql = ta.get_shared_visibility_query('j')
                 stop_clause = getattr(ta._INTERACTIVE_FILTER_CTX, 'stop_clause', '')
                 stop_params = list(getattr(ta._INTERACTIVE_FILTER_CTX, 'stop_params', []))
 
-                query = f"""
-                    WITH visits AS (
-                        SELECT username, originId AS stopId, departurePlanned AS visitTime
-                        FROM journeys
-                        WHERE username IN ({placeholders}) {d_sql} {vis_sql}
+                via_union_sql = ""
+                if include_inter:
+                    via_union_sql = """
                         UNION ALL
-                        SELECT username, destinationId AS stopId, arrivalPlanned AS visitTime
-                        FROM journeys
-                        WHERE username IN ({placeholders}) {d_sql} {vis_sql}
+                        SELECT fj.username, ts.stationId AS stopId,
+                               COALESCE(ts.departurePlanned, ts.arrivalPlanned, fj.departurePlanned) AS visitTime,
+                               1 AS is_via
+                        FROM filtered_journeys fj
+                        JOIN trip_stopovers ts ON fj.tripId = ts.tripId
+                        WHERE fj.originStopIndex IS NOT NULL
+                          AND fj.destinationStopIndex IS NOT NULL
+                          AND ts.stopIndex > fj.originStopIndex
+                          AND ts.stopIndex < fj.destinationStopIndex
+                          AND COALESCE(ts.cancelled, 0) = 0
+                    """
+
+                query = f"""
+                    WITH filtered_journeys AS (
+                        SELECT j.username, j.originId, j.destinationId,
+                               j.departurePlanned, j.arrivalPlanned,
+                               j.tripId, j.originStopIndex, j.destinationStopIndex
+                        FROM journeys j
+                        WHERE j.username IN ({placeholders}) {d_sql} {vis_sql}
+                    ),
+                    visits AS (
+                        SELECT fj.username, fj.originId AS stopId, fj.departurePlanned AS visitTime, 0 AS is_via
+                        FROM filtered_journeys fj
+                        UNION ALL
+                        SELECT fj.username, fj.destinationId AS stopId, fj.arrivalPlanned AS visitTime, 0 AS is_via
+                        FROM filtered_journeys fj
+                        {via_union_sql}
                     )
                     SELECT v.stopId, s.stopName, s.latitude, s.longitude, s.timezone,
-                           v.username, COUNT(*) AS cnt, MAX(v.visitTime) AS last_visit
+                           v.username, COUNT(*) AS cnt,
+                           SUM(CASE WHEN v.is_via = 0 THEN 1 ELSE 0 END) AS direct_cnt,
+                           SUM(CASE WHEN v.is_via = 1 THEN 1 ELSE 0 END) AS via_cnt,
+                           MAX(CASE WHEN datetime(v.visitTime) <= datetime('now')
+                                    THEN datetime(v.visitTime) || 'Z'
+                                    ELSE NULL END) AS last_visit
                     FROM visits v
                     JOIN stops s ON v.stopId = s.id
                     WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL {stop_clause}
                     GROUP BY v.stopId, v.username
                 """
                 cur = conn.cursor()
-                cur.execute(query, base_params + base_params + stop_params)
+                cur.execute(query, base_params + stop_params)
                 rows = cur.fetchall()
 
         stops_agg = {}
         user_stats = {}
 
-        for s_id, s_name, lat_raw, lon_raw, tz_raw, u, cnt, last_visit in rows:
+        for s_id, s_name, lat_raw, lon_raw, tz_raw, u, cnt, direct_cnt, via_cnt, last_visit in rows:
             if lat_raw is None or lon_raw is None:
                 continue
             try:
@@ -2693,7 +3206,7 @@ def api_interactive_map_stops_data():
                     'tz': tz_raw or 'Europe/Berlin',
                     'users': {}
                 }
-            stops_agg[s_id]['users'][u] = (int(cnt), last_visit)
+            stops_agg[s_id]['users'][u] = (int(cnt), int(direct_cnt or 0), int(via_cnt or 0), last_visit)
 
             if u not in user_stats:
                 user_stats[u] = {
@@ -2758,14 +3271,17 @@ def api_interactive_map_stops_data():
         tz_cache = {}
         def _fmt_last_visit(iso_str, tz_name):
             if not iso_str:
-                return 'Unbekannt'
+                return 'Noch nicht besucht (geplant)'
             try:
                 if tz_name not in tz_cache:
                     try:
                         tz_cache[tz_name] = ZoneInfo(tz_name)
                     except Exception:
                         tz_cache[tz_name] = ZoneInfo('Europe/Berlin')
-                dt = datetime.fromisoformat(str(iso_str).replace('Z', '+00:00')).astimezone(tz_cache[tz_name])
+                dt = datetime.fromisoformat(str(iso_str).replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.astimezone(tz_cache[tz_name])
                 return dt.strftime('%d.%m.%Y, %H:%M Uhr')
             except Exception:
                 return str(iso_str)[:16].replace('T', ' ') + ' Uhr'
@@ -2777,7 +3293,7 @@ def api_interactive_map_stops_data():
             is_hub_any = False
             u_entries = []
 
-            for u, (cnt_i, l_vis) in s_data['users'].items():
+            for u, (cnt_i, dv_i, vv_i, l_vis) in s_data['users'].items():
                 st = user_stats[u]
                 total_visits += cnt_i
                 if st['hubId'] == s_id:
@@ -2814,6 +3330,8 @@ def api_interactive_map_stops_data():
                 u_entries.append({
                     'u': u,
                     'v': cnt_i,
+                    'dv': dv_i,
+                    'vv': vv_i,
                     'hd': hd_val,
                     'hdStr': hd_str,
                     'lv': _fmt_last_visit(l_vis, s_data['tz']),
@@ -2859,6 +3377,7 @@ def api_interactive_map_stops_data():
             'summary': summary,
             'user_colors': user_colors,
             'is_single_user': is_single_user,
+            'include_inter': include_inter,
             'user_stats': user_stats_out,
             'stops': stops_out
         })

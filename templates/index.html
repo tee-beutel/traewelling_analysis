@@ -165,7 +165,7 @@
                     <div id="syncUsersContainer" style="max-height: 260px; overflow-y: auto; border: 1px solid #e1e4e8; border-radius: 8px; padding: 6px 10px; background: #fafbfc; margin-bottom: 14px;">
                         {% if sync_users %}
                             {% for u in sync_users %}
-                            <label class="sync-user-item" data-username="{{ u.username|lower }}" data-has-data="{{ 'true' if u.last_arrival_date else 'false' }}">
+                            <label class="sync-user-item" data-username="{{ u.username|lower }}" data-has-data="{{ 'true' if (u.last_arrival_date or u.future_trip_count) else 'false' }}">
                                 <div class="sync-user-left">
                                     <input type="checkbox" name="users" value="{{ u.username }}" {% if u.is_self %}checked{% endif %} class="sync-user-checkbox">
                                     <span class="sync-username-text">
@@ -174,8 +174,12 @@
                                 </div>
                                 <div class="sync-user-status-col" id="statusCol-{{ u.username }}">
                                     {% if u.last_arrival_date %}
-                                    <span class="sync-badge sync-badge-has-data" title="{{ u.trip_count }} sichtbare Fahrten in der Datenbank">
-                                        Stand: {{ u.last_arrival_date }}
+                                    <span class="sync-badge sync-badge-has-data" title="{{ u.trip_count }} sichtbare Fahrten in der Datenbank{% if u.future_trip_count %} (davon {{ u.future_trip_count }} in der Zukunft){% endif %}">
+                                        Stand: {{ u.last_arrival_date }}{% if u.future_trip_count %} (+{{ u.future_trip_count }} geplant){% endif %}
+                                    </span>
+                                    {% elif u.future_trip_count %}
+                                    <span class="sync-badge sync-badge-has-data" title="{{ u.future_trip_count }} zukünftige/geplante Fahrten in der Datenbank">
+                                        Geplant: {{ u.future_trip_count }}
                                     </span>
                                     {% else %}
                                     <span class="sync-badge sync-badge-no-data">
@@ -600,16 +604,25 @@
                     const col = document.getElementById('statusCol-' + u.username);
                     const item = col ? col.closest('.sync-user-item') : null;
                     if (col && item) {
-                        item.setAttribute('data-has-data', u.last_arrival_date ? 'true' : 'false');
+                        const futureCnt = Number(u.future_trip_count || 0);
+                        item.setAttribute('data-has-data', (u.last_arrival_date || futureCnt > 0) ? 'true' : 'false');
                         const hasInvisibleBadge = col.querySelector('.sync-badge-invisible') !== null;
                         const invisibleBadgeHtml = hasInvisibleBadge
                             ? `<span class="sync-badge sync-badge-no-data sync-badge-invisible" style="background: #fff8e1; color: #9a6700; border: 1px solid #ffe082;" title="Privates Profil (kein Freund) – Check-ins können unsichtbar sein">⚠️ Check-ins wahrscheinlich unsichtbar</span> `
                             : '';
                         if (u.last_arrival_date) {
+                            const futureHintTitle = futureCnt > 0 ? ` (davon ${futureCnt} in der Zukunft)` : '';
+                            const futureHintText = futureCnt > 0 ? ` (+${futureCnt} geplant)` : '';
                             col.innerHTML = `
                                 ${invisibleBadgeHtml}
-                                <span class="sync-badge sync-badge-has-data" title="${u.trip_count} sichtbare Fahrten in der Datenbank">
-                                    Stand: ${u.last_arrival_date}
+                                <span class="sync-badge sync-badge-has-data" title="${u.trip_count} sichtbare Fahrten in der Datenbank${futureHintTitle}">
+                                    Stand: ${u.last_arrival_date}${futureHintText}
+                                </span>`;
+                        } else if (futureCnt > 0) {
+                            col.innerHTML = `
+                                ${invisibleBadgeHtml}
+                                <span class="sync-badge sync-badge-has-data" title="${futureCnt} zukünftige/geplante Fahrten in der Datenbank">
+                                    Geplant: ${futureCnt}
                                 </span>`;
                         } else {
                             col.innerHTML = `
