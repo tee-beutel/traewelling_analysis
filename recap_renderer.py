@@ -134,6 +134,18 @@ class FontManager:
                 self._cache[key] = ImageFont.load_default()
         return self._cache[key]
 
+    def scaled(
+        self,
+        style: str,
+        base_size: int,
+        canvas_height: int,
+        ref_height: int = 1350,
+        min_size: int = 18,
+    ) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        ratio = (float(canvas_height) / float(ref_height)) if ref_height > 0 else 1.0
+        px = max(min_size, int(round(base_size * ratio)))
+        return self.get(style, px)
+
 
 _FONTS_SINGLETON: FontManager | None = None
 
@@ -1188,9 +1200,9 @@ def render_bahnhofstafel(
 
     draw.rectangle((0, 0, W, 220), fill=(0, 25, 58, 255))
     draw.rectangle((0, 220, W, 228), fill=(255, 255, 255, 220))
-    draw.text((54, 34), "Abfahrt  /  Jahresrecap", font=fonts.get("black", 50), fill=(255, 255, 255, 255))
-    draw.text((54, 106), truncate_text(draw, subtitle, fonts.get("bold", 34), 760), font=fonts.get("bold", 34), fill=(255, 214, 0, 255))
-    draw.text((54, 158), truncate_text(draw, f"Zeitraum: {dataset['date_range_str']}   •   {dataset['period_label']}", fonts.get("mono", 22), 760), font=fonts.get("mono", 22), fill=(186, 212, 245, 255))
+    draw.text((54, 34), "Abfahrt  /  Jahresrecap", font=fonts.scaled("black", 50, H, 1350), fill=(255, 255, 255, 255))
+    draw.text((54, 104), truncate_text(draw, subtitle, fonts.scaled("bold", 34, H, 1350), 760), font=fonts.scaled("bold", 34, H, 1350), fill=(255, 214, 0, 255))
+    draw.text((54, 158), truncate_text(draw, f"Zeitraum: {dataset['date_range_str']}   •   {dataset['period_label']}", fonts.scaled("mono", 22, H, 1350), 760), font=fonts.scaled("mono", 22, H, 1350), fill=(186, 212, 245, 255))
     draw_station_clock(bg, (W - 115, 110), radius=68, hour=10, minute=10)
     draw = ImageDraw.Draw(bg, "RGBA")
 
@@ -1198,10 +1210,11 @@ def render_bahnhofstafel(
         _draw_empty_notice(bg, fonts, f"Keine sichtbaren Fahrten für {handle} im gewählten Zeitraum", dark=True)
         return bg.convert("RGB"), hc.items
 
-    y_hdr = 250
-    draw.text((54, y_hdr), "KATEGORIE", font=fonts.get("bold", 22), fill=(147, 197, 253, 255))
-    draw.text((290, y_hdr), "KENNZAHL / REISEDATEN", font=fonts.get("bold", 22), fill=(147, 197, 253, 255))
-    draw.text((W - 230, y_hdr), "GLEIS / WERT", font=fonts.get("bold", 22), fill=(147, 197, 253, 255))
+    y_hdr = 248
+    f_hdr = fonts.scaled("bold", 22, H, 1350)
+    draw.text((54, y_hdr), "KATEGORIE", font=f_hdr, fill=(147, 197, 253, 255))
+    draw.text((258, y_hdr), "KENNZAHL / REISEDATEN", font=f_hdr, fill=(147, 197, 253, 255))
+    draw.text((W - 274, y_hdr), "GLEIS / WERT", font=f_hdr, fill=(147, 197, 253, 255))
     draw.line((44, y_hdr + 36, W - 44, y_hdr + 36), fill=(255, 255, 255, 110), width=2)
 
     default_rows = [
@@ -1214,7 +1227,12 @@ def render_bahnhofstafel(
         ("kpi", {"metric": "punctuality", "threshold": 6}, (22, 163, 74), True),
     ]
 
-    row_y, row_h = 302, 114
+    f_badge = fonts.scaled("black", 22, H, 1350)
+    f_main = fonts.scaled("black", 41, H, 1350)
+    f_sub = fonts.scaled("regular", 23, H, 1350)
+    f_right = fonts.scaled("mono_bold", 27, H, 1350)
+
+    row_y, row_h = 300, 114
     for idx in range(7):
         slot_id = f"row_{idx + 1}"
         def_kind, def_cfg, def_col, is_hl = default_rows[idx]
@@ -1224,14 +1242,14 @@ def render_bahnhofstafel(
         if kind == "list":
             l_res = _resolve_list(dataset, cfg, privacy, False)
             top = l_res["items"][0] if l_res["items"] else {"label": "-", "val_str": "-", "sub": "Keine Einträge", "color": None}
-            badge = truncate_text(draw, l_res["title"].replace("TOP ", "").split("(")[0].strip()[:10], fonts.get("black", 22), 170)
+            badge = truncate_text(draw, l_res["title"].replace("TOP ", "").split("(")[0].strip()[:10], f_badge, 164)
             b_rgb = hex_to_rgb(top.get("color")) if top.get("color") else def_col
             main_txt = top["label"]
             sub_txt = top["sub"]
             right_txt = top["val_str"]
         else:
             k_res = _resolve_kpi_for_stats(stats, {}, cfg, False, privacy)
-            badge = k_res["badge"]
+            badge = truncate_text(draw, k_res["badge"], f_badge, 164)
             b_rgb = def_col
             if cfg.get("metric") == "punctuality" and float(stats.get("avg_arrival_delay", 0)) > 5:
                 b_rgb = (220, 38, 38)
@@ -1242,42 +1260,46 @@ def render_bahnhofstafel(
         rbox = (36, row_y, W - 36, row_y + row_h - 8)
         fill_r = (14, 62, 128, 215) if idx % 2 == 0 else (4, 38, 86, 225)
         draw.rounded_rectangle(rbox, radius=10, fill=fill_r)
-        draw.rounded_rectangle((54, row_y + 20, 246, row_y + 84), radius=10, fill=(*b_rgb, 255))
-        bw_t = draw.textlength(badge, font=fonts.get("black", 22))
-        draw.text((54 + (192 - bw_t) / 2, row_y + 39), badge, font=fonts.get("black", 22), fill=(255, 255, 255, 255))
+        draw.rounded_rectangle((54, row_y + 18, 236, row_y + 86), radius=10, fill=(*b_rgb, 255))
+        bw_t = draw.textlength(badge, font=f_badge)
+        draw.text((54 + (182 - bw_t) / 2, row_y + 39), badge, font=f_badge, fill=(255, 255, 255, 255))
 
-        draw.text((274, row_y + 14), truncate_text(draw, main_txt, fonts.get("black", 36), 545), font=fonts.get("black", 36), fill=(255, 255, 255, 255))
-        draw.text((274, row_y + 66), truncate_text(draw, sub_txt, fonts.get("regular", 22), 545), font=fonts.get("regular", 22), fill=(191, 219, 254, 255))
+        draw.text((258, row_y + 10), truncate_text(draw, main_txt, f_main, 530), font=f_main, fill=(255, 255, 255, 255))
+        draw.text((258, row_y + 62), truncate_text(draw, sub_txt, f_sub, 530), font=f_sub, fill=(191, 219, 254, 255))
 
         if is_hl:
-            draw.rounded_rectangle((W - 246, row_y + 20, W - 54, row_y + 82), radius=8, fill=(255, 255, 255, 250))
+            draw.rounded_rectangle((W - 274, row_y + 18, W - 54, row_y + 86), radius=8, fill=(255, 255, 255, 250))
             rt_col = (0, 34, 78, 255)
         else:
-            draw.rounded_rectangle((W - 246, row_y + 20, W - 54, row_y + 82), radius=8, fill=(0, 20, 52, 190), outline=(96, 165, 250, 95), width=2)
+            draw.rounded_rectangle((W - 274, row_y + 18, W - 54, row_y + 86), radius=8, fill=(0, 20, 52, 190), outline=(96, 165, 250, 95), width=2)
             rt_col = (255, 214, 0, 255)
-        r_fit = truncate_text(draw, right_txt, fonts.get("mono_bold", 25), 178)
-        rw_t = draw.textlength(r_fit, font=fonts.get("mono_bold", 25))
-        draw.text((W - 246 + (192 - rw_t) / 2, row_y + 37), r_fit, font=fonts.get("mono_bold", 25), fill=rt_col)
+        r_fit = truncate_text(draw, right_txt, f_right, 200)
+        rw_t = draw.textlength(r_fit, font=f_right)
+        draw.text((W - 274 + (220 - rw_t) / 2, row_y + 37), r_fit, font=f_right, fill=rt_col)
 
         hc.add(slot_id, f"Tafel-Zeile {idx + 1}", kind, rbox, cfg)
         row_y += row_h
 
     # Gelbes Laufband
-    ticker_y = 1122
-    tbox = (44, ticker_y, W - 44, ticker_y + 122)
+    ticker_y = 1120
+    tbox = (44, ticker_y, W - 44, ticker_y + 124)
     hl_cfg = slots.get("highlight_ticker") or {"highlight_type": "longest_trip_km"}
     hl_res = _resolve_highlight(dataset, hl_cfg, privacy, False)
     bd_res = _resolve_highlight(dataset, {"highlight_type": "busiest_day", "basis": "distance_km"}, privacy, False)
     draw.rounded_rectangle(tbox, radius=12, fill=(255, 214, 0, 255))
-    draw.text((70, ticker_y + 14), f"+++  {truncate_text(draw, hl_res['title'], fonts.get('black', 23), W - 180)}  +++", font=fonts.get("black", 23), fill=(0, 30, 70, 255))
-    draw.text((70, ticker_y + 49), truncate_text(draw, hl_res["main"], fonts.get("bold", 23), W - 140), font=fonts.get("bold", 23), fill=(15, 23, 42, 255))
+    f_tick_hdr = fonts.scaled("black", 24, H, 1350)
+    f_tick_main = fonts.scaled("bold", 24, H, 1350)
+    f_tick_sub = fonts.scaled("medium", 22, H, 1350)
+    draw.text((70, ticker_y + 13), f"+++  {truncate_text(draw, hl_res['title'], f_tick_hdr, W - 180)}  +++", font=f_tick_hdr, fill=(0, 30, 70, 255))
+    draw.text((70, ticker_y + 49), truncate_text(draw, hl_res["main"], f_tick_main, W - 140), font=f_tick_main, fill=(15, 23, 42, 255))
     info2 = f"{hl_res['sub']}   •   {bd_res['main']}"
-    draw.text((70, ticker_y + 82), truncate_text(draw, info2, fonts.get("medium", 21), W - 140), font=fonts.get("medium", 21), fill=(30, 41, 59, 255))
+    draw.text((70, ticker_y + 84), truncate_text(draw, info2, f_tick_sub, W - 140), font=f_tick_sub, fill=(30, 41, 59, 255))
     hc.add("highlight_ticker", "Gelbes Rekord-Laufband", "highlight", tbox, hl_cfg)
 
     footer = f"FIA-ANZEIGE  •  {handle}  •  ALLE ANGABEN OHNE GEWÄHR"
-    fw = draw.textlength(footer, font=fonts.get("mono", 20))
-    draw.text(((W - fw) / 2, H - 56), footer, font=fonts.get("mono", 20), fill=(147, 197, 253, 180))
+    f_ft = fonts.scaled("mono", 20, H, 1350)
+    fw = draw.textlength(footer, font=f_ft)
+    draw.text(((W - fw) / 2, H - 56), footer, font=f_ft, fill=(147, 197, 253, 180))
 
     return bg.convert("RGB"), hc.items
 
@@ -1406,9 +1428,9 @@ def render_fahrkarte(
             ptxt = fmt_dec(mval, 1) if chart_res["basis"] in ("duration_h", "avg_delay") else fmt_int(mval)
             pw_t = draw.textlength(ptxt, font=fonts.get("bold", 18))
             draw.text((bx0 + (bar_w - pw_t) / 2, by0 - 24), ptxt, font=fonts.get("bold", 18), fill=crimson)
-        lbl_fit = truncate_text(draw, mlbl, fonts.get("mono_bold", 17), int(slot_w) + 6)
-        lw_t = draw.textlength(lbl_fit, font=fonts.get("mono_bold", 17))
-        draw.text((bx0 + (bar_w - lw_t) / 2, chart_y1 + 8), lbl_fit, font=fonts.get("mono_bold", 17), fill=muted)
+        lbl_fit = truncate_text(draw, mlbl, fonts.scaled("mono_bold", 18, H, 1350), int(slot_w) + 6)
+        lw_t = draw.textlength(lbl_fit, font=fonts.scaled("mono_bold", 18, H, 1350))
+        draw.text((bx0 + (bar_w - lw_t) / 2, chart_y1 + 8), lbl_fit, font=fonts.scaled("mono_bold", 18, H, 1350), fill=muted)
     hc.add("chart_main", "Aktivitäts-Diagramm", "chart", chart_box, chart_cfg)
 
     # Barcode + Rekord-Box
@@ -2182,10 +2204,10 @@ def render_zugverband_tafel(
 
     draw.rectangle((0, 0, W, 218), fill=(0, 24, 56, 255))
     draw.rectangle((0, 218, W, 226), fill=(255, 255, 255, 225))
-    draw.text((50, 30), "Zugverband  /  Team-Recap", font=fonts.get("black", 48), fill=(255, 255, 255, 255))
+    draw.text((50, 30), "Zugverband  /  Team-Recap", font=fonts.scaled("black", 48, H, 1350), fill=(255, 255, 255, 255))
     u_line = _format_team_header(users, privacy, max_show=4)
-    draw.text((50, 102), truncate_text(draw, u_line, fonts.get("bold", 32), 780), font=fonts.get("bold", 32), fill=(255, 214, 0, 255))
-    draw.text((50, 156), f"Zeitraum: {dataset['date_range_str']}   •   Gesamt: {fmt_int(comb.get('total_distance_km', 0))} km", font=fonts.get("mono", 22), fill=(186, 212, 245, 255))
+    draw.text((50, 102), truncate_text(draw, u_line, fonts.scaled("bold", 32, H, 1350), 780), font=fonts.scaled("bold", 32, H, 1350), fill=(255, 214, 0, 255))
+    draw.text((50, 156), truncate_text(draw, f"Zeitraum: {dataset['date_range_str']}   •   Gesamt: {fmt_int(comb.get('total_distance_km', 0))} km", fonts.scaled("mono", 22, H, 1350), 780), font=fonts.scaled("mono", 22, H, 1350), fill=(186, 212, 245, 255))
     draw_station_clock(bg, (W - 112, 109), radius=66, hour=10, minute=10)
     draw = ImageDraw.Draw(bg, "RGBA")
 
@@ -2194,47 +2216,57 @@ def render_zugverband_tafel(
         return bg.convert("RGB"), hc.items
 
     # Sektion 1: Reisende
-    y_s1 = 248
-    draw.text((50, y_s1), "REISENDE (NACH DISTANZ)", font=fonts.get("bold", 21), fill=(147, 197, 253, 255))
-    draw.text((535, y_s1), "FAHRTEN / ZEIT", font=fonts.get("bold", 21), fill=(147, 197, 253, 255))
-    draw.text((W - 246, y_s1), "DISTANZ", font=fonts.get("bold", 21), fill=(147, 197, 253, 255))
-    draw.line((44, y_s1 + 32, W - 44, y_s1 + 32), fill=(255, 255, 255, 115), width=2)
+    y_s1 = 242
+    f_sec_hdr = fonts.scaled("bold", 21, H, 1350)
+    draw.text((50, y_s1), "REISENDE (NACH DISTANZ)", font=f_sec_hdr, fill=(147, 197, 253, 255))
+    draw.text((495, y_s1), "FAHRTEN / ZEIT", font=f_sec_hdr, fill=(147, 197, 253, 255))
+    draw.text((W - 274, y_s1), "DISTANZ", font=f_sec_hdr, fill=(147, 197, 253, 255))
+    draw.line((44, y_s1 + 31, W - 44, y_s1 + 31), fill=(255, 255, 255, 115), width=2)
 
     sorted_users = sorted(enumerate(users), key=lambda pair: float((pair[1].get("stats") or {}).get("total_distance_km", 0.0)), reverse=True)
-    row_y = y_s1 + 46
-    row_h = 120 if len(sorted_users) <= 2 else (102 if len(sorted_users) == 3 else 84)
+    row_y = y_s1 + 42
+    row_h = 116 if len(sorted_users) <= 2 else (98 if len(sorted_users) == 3 else 82)
     hide_home = bool(privacy.get("hide_home_stops", False))
+
+    f_rk = fonts.scaled("black", 26, H, 1350)
+    f_u_name = fonts.scaled("black", 32 if len(sorted_users) <= 3 else 28, H, 1350)
+    f_u_sub = fonts.scaled("regular", 21 if len(sorted_users) <= 3 else 19, H, 1350)
+    f_u_mid_top = fonts.scaled("bold", 25 if len(sorted_users) <= 3 else 23, H, 1350)
+    f_u_mid_sub = fonts.scaled("regular", 20 if len(sorted_users) <= 3 else 19, H, 1350)
+    f_right_box = fonts.scaled("mono_bold", 27, H, 1350)
 
     for rank, (orig_i, u) in enumerate(sorted_users):
         st = u.get("stats") or {}
         fill_r = (14, 62, 128, 220) if rank % 2 == 0 else (4, 38, 86, 230)
         draw.rounded_rectangle((38, row_y, W - 38, row_y + row_h - 8), radius=10, fill=fill_r)
         u_rgb = hex_to_rgb(u.get("color_dark", USER_PALETTE[orig_i % 4]))
-        draw.rounded_rectangle((54, row_y + 12, 124, row_y + row_h - 20), radius=10, fill=(*u_rgb, 255))
+        draw.rounded_rectangle((54, row_y + 10, 116, row_y + row_h - 18), radius=10, fill=(*u_rgb, 255))
         rk = f"#{rank + 1}"
-        rkw = draw.textlength(rk, font=fonts.get("black", 26))
-        draw.text((54 + (70 - rkw) / 2, row_y + (row_h - 38) // 2), rk, font=fonts.get("black", 26), fill=(10, 20, 40, 255))
+        rkw = draw.textlength(rk, font=f_rk)
+        draw.text((54 + (62 - rkw) / 2, row_y + (row_h - 38) // 2), rk, font=f_rk, fill=(10, 20, 40, 255))
 
         hname = _format_user_handle(u, orig_i, privacy)
-        draw.text((144, row_y + 10), truncate_text(draw, hname, fonts.get("black", 30 if len(sorted_users) <= 3 else 26), 370), font=fonts.get("black", 30 if len(sorted_users) <= 3 else 26), fill=(255, 255, 255, 255))
+        draw.text((132, row_y + (10 if len(sorted_users) <= 3 else 8)), truncate_text(draw, hname, f_u_name, 345), font=f_u_name, fill=(255, 255, 255, 255))
         tl = st.get("top_line") or ("-", 0.0, 0)
         ts = st.get("top_stop") or ("-", 0)
         sub_txt = f"Top: {clean_text(tl[0])}" if hide_home else f"Top: {clean_text(tl[0])}  •  Hub: {clean_text(ts[0])}"
-        draw.text((144, row_y + (50 if len(sorted_users) <= 3 else 44)), truncate_text(draw, sub_txt, fonts.get("regular", 19), 375), font=fonts.get("regular", 19), fill=(191, 219, 254, 255))
+        draw.text((132, row_y + (50 if len(sorted_users) <= 3 else 43)), truncate_text(draw, sub_txt, f_u_sub, 345), font=f_u_sub, fill=(191, 219, 254, 255))
 
-        draw.text((535, row_y + 12), f"{fmt_int(st.get('total_trips', 0))} Check-ins", font=fonts.get("bold", 24), fill=(255, 255, 255, 255))
-        draw.text((535, row_y + (48 if len(sorted_users) <= 3 else 43)), f"{fmt_duration_short(st.get('total_duration_min', 0))}  •  {fmt_dec(_get_punctuality_pct(st, 6), 0)}% pünktl.", font=fonts.get("regular", 19), fill=(191, 219, 254, 255))
+        mid_top_txt = f"{fmt_int(st.get('total_trips', 0))} Check-ins"
+        mid_sub_txt = f"{fmt_duration_short(st.get('total_duration_min', 0))}  •  {fmt_dec(_get_punctuality_pct(st, 6), 0)}% pünktl."
+        draw.text((495, row_y + (12 if len(sorted_users) <= 3 else 10)), truncate_text(draw, mid_top_txt, f_u_mid_top, 295), font=f_u_mid_top, fill=(255, 255, 255, 255))
+        draw.text((495, row_y + (49 if len(sorted_users) <= 3 else 43)), truncate_text(draw, mid_sub_txt, f_u_mid_sub, 295), font=f_u_mid_sub, fill=(191, 219, 254, 255))
 
-        draw.rounded_rectangle((W - 252, row_y + 12, W - 54, row_y + row_h - 20), radius=8, fill=(0, 20, 52, 200), outline=(96, 165, 250, 100), width=2)
-        dtxt = f"{fmt_int(st.get('total_distance_km', 0))} km"
-        dtw = draw.textlength(dtxt, font=fonts.get("mono_bold", 25))
-        draw.text((W - 252 + (198 - dtw) / 2, row_y + (row_h - 36) // 2), dtxt, font=fonts.get("mono_bold", 25), fill=(255, 214, 0, 255))
+        draw.rounded_rectangle((W - 274, row_y + 10, W - 54, row_y + row_h - 18), radius=8, fill=(0, 20, 52, 200), outline=(96, 165, 250, 100), width=2)
+        dtxt = truncate_text(draw, f"{fmt_int(st.get('total_distance_km', 0))} km", f_right_box, 200)
+        dtw = draw.textlength(dtxt, font=f_right_box)
+        draw.text((W - 274 + (220 - dtw) / 2, row_y + (row_h - 38) // 2), dtxt, font=f_right_box, fill=(255, 214, 0, 255))
         row_y += row_h
 
     # Sektion 2: 4 konfigurierbare Team-Zeilen
-    y_s2 = max(row_y + 14, 608)
-    draw.text((50, y_s2), "GEMEINSAME FAHRTEN & TEAM-KENNZAHLEN", font=fonts.get("bold", 21), fill=(255, 214, 0, 255))
-    draw.line((44, y_s2 + 32, W - 44, y_s2 + 32), fill=(255, 214, 0, 140), width=2)
+    y_s2 = max(row_y + 12, 594)
+    draw.text((50, y_s2), "GEMEINSAME FAHRTEN & TEAM-KENNZAHLEN", font=f_sec_hdr, fill=(255, 214, 0, 255))
+    draw.line((44, y_s2 + 30, W - 44, y_s2 + 30), fill=(255, 214, 0, 140), width=2)
 
     default_synergy = [
         ({"metric": "shared_distance_km", "basis": "total"}, (230, 25, 75)),
@@ -2242,9 +2274,14 @@ def render_zugverband_tafel(
         ({"list_type": "common_stops", "basis": "trips"}, (16, 145, 96)),
         ({"list_type": "shared_lines", "basis": "distance_km"}, (124, 58, 237)),
     ]
-    sy = y_s2 + 44
-    avail_h = 1108 - sy
-    sh_h = min(114, max(92, avail_h // 4))
+    sy = y_s2 + 40
+    avail_h = 1114 - sy
+    sh_h = min(116, max(106, avail_h // 4))
+
+    f_syn_badge = fonts.scaled("black", 22, H, 1350)
+    f_syn_main = fonts.scaled("black", 40, H, 1350)
+    f_syn_sub = fonts.scaled("regular", 23, H, 1350)
+
     for idx in range(4):
         sid = f"syn_row_{idx + 1}"
         def_cfg, def_col = default_synergy[idx]
@@ -2253,46 +2290,50 @@ def render_zugverband_tafel(
         if kind == "list":
             l_res = _resolve_list(dataset, cfg, privacy, True)
             top = l_res["items"][0] if l_res["items"] else {"label": "Keine", "val_str": "-", "sub": "-"}
-            badge = truncate_text(draw, l_res["title"].split()[0][:10], fonts.get("black", 22), 170)
+            badge = truncate_text(draw, l_res["title"].split()[0][:10], f_syn_badge, 164)
             main_t, sub_t, right_t = top["label"], top["sub"], top["val_str"]
         else:
             k_res = _resolve_kpi_for_stats(comb, multi_info, cfg, True, privacy)
-            badge = k_res["badge"]
+            badge = truncate_text(draw, k_res["badge"], f_syn_badge, 164)
             main_t, sub_t, right_t = k_res["value"], k_res["sub"], k_res["pill"]
 
         rbox = (38, sy, W - 38, sy + sh_h - 8)
         fill_r = (14, 62, 128, 215) if idx % 2 == 0 else (4, 38, 86, 225)
         draw.rounded_rectangle(rbox, radius=10, fill=fill_r)
-        draw.rounded_rectangle((54, sy + 16, 246, sy + sh_h - 24), radius=10, fill=(*def_col, 255))
-        bw_t = draw.textlength(badge, font=fonts.get("black", 22))
-        draw.text((54 + (192 - bw_t) / 2, sy + (sh_h - 36) // 2), badge, font=fonts.get("black", 22), fill=(255, 255, 255, 255))
+        draw.rounded_rectangle((54, sy + 14, 236, sy + sh_h - 22), radius=10, fill=(*def_col, 255))
+        bw_t = draw.textlength(badge, font=f_syn_badge)
+        draw.text((54 + (182 - bw_t) / 2, sy + (sh_h - 34) // 2), badge, font=f_syn_badge, fill=(255, 255, 255, 255))
 
-        draw.text((274, sy + 12), truncate_text(draw, main_t, fonts.get("black", 32), 535), font=fonts.get("black", 32), fill=(255, 255, 255, 255))
-        draw.text((274, sy + 54), truncate_text(draw, sub_t, fonts.get("regular", 20), 535), font=fonts.get("regular", 20), fill=(191, 219, 254, 255))
+        draw.text((258, sy + 10), truncate_text(draw, main_t, f_syn_main, 530), font=f_syn_main, fill=(255, 255, 255, 255))
+        draw.text((258, sy + 60), truncate_text(draw, sub_t, f_syn_sub, 530), font=f_syn_sub, fill=(191, 219, 254, 255))
 
-        draw.rounded_rectangle((W - 246, sy + 16, W - 54, sy + sh_h - 24), radius=8, fill=(255, 255, 255, 248) if idx == 0 else (0, 20, 52, 190), outline=(96, 165, 250, 95) if idx != 0 else None, width=2)
+        draw.rounded_rectangle((W - 274, sy + 14, W - 54, sy + sh_h - 22), radius=8, fill=(255, 255, 255, 248) if idx == 0 else (0, 20, 52, 190), outline=(96, 165, 250, 95) if idx != 0 else None, width=2)
         rt_col = (0, 34, 78, 255) if idx == 0 else (255, 214, 0, 255)
-        r_fit = truncate_text(draw, right_t, fonts.get("mono_bold", 24), 178)
-        rw_t = draw.textlength(r_fit, font=fonts.get("mono_bold", 24))
-        draw.text((W - 246 + (192 - rw_t) / 2, sy + (sh_h - 34) // 2), r_fit, font=fonts.get("mono_bold", 24), fill=rt_col)
+        r_fit = truncate_text(draw, right_t, f_right_box, 200)
+        rw_t = draw.textlength(r_fit, font=f_right_box)
+        draw.text((W - 274 + (220 - rw_t) / 2, sy + (sh_h - 36) // 2), r_fit, font=f_right_box, fill=rt_col)
 
         hc.add(sid, f"Team-Zeile {idx + 1}", kind, rbox, cfg)
         sy += sh_h
 
     # Gelbes Laufband
-    ticker_y = 1122
+    ticker_y = max(sy + 8, 1122)
     tbox = (44, ticker_y, W - 44, ticker_y + 122)
     hl_cfg = slots.get("highlight_ticker") or {"highlight_type": "longest_shared_trip"}
     hl_res = _resolve_highlight(dataset, hl_cfg, privacy, True)
     draw.rounded_rectangle(tbox, radius=12, fill=(255, 214, 0, 255))
-    draw.text((68, ticker_y + 14), f"+++  {truncate_text(draw, hl_res['title'], fonts.get('black', 23), W - 180)}  +++", font=fonts.get("black", 23), fill=(0, 30, 70, 255))
-    draw.text((68, ticker_y + 49), truncate_text(draw, hl_res["main"], fonts.get("bold", 23), W - 136), font=fonts.get("bold", 23), fill=(15, 23, 42, 255))
-    draw.text((68, ticker_y + 82), truncate_text(draw, hl_res["sub"], fonts.get("medium", 22), W - 136), font=fonts.get("medium", 22), fill=(30, 41, 59, 255))
+    f_t_hdr = fonts.scaled("black", 24, H, 1350)
+    f_t_main = fonts.scaled("bold", 24, H, 1350)
+    f_t_sub = fonts.scaled("medium", 22, H, 1350)
+    draw.text((68, ticker_y + 13), f"+++  {truncate_text(draw, hl_res['title'], f_t_hdr, W - 180)}  +++", font=f_t_hdr, fill=(0, 30, 70, 255))
+    draw.text((68, ticker_y + 49), truncate_text(draw, hl_res["main"], f_t_main, W - 136), font=f_t_main, fill=(15, 23, 42, 255))
+    draw.text((68, ticker_y + 83), truncate_text(draw, hl_res["sub"], f_t_sub, W - 136), font=f_t_sub, fill=(30, 41, 59, 255))
     hc.add("highlight_ticker", "Gelbes Team-Laufband", "highlight", tbox, hl_cfg)
 
     footer = "FIA-TEAMANZEIGE  •  traewelling.de  •  ZUSAMMEN FÄHRT MAN WENIGER ALLEIN"
-    fw = draw.textlength(footer, font=fonts.get("mono", 19))
-    draw.text(((W - fw) / 2, H - 56), footer, font=fonts.get("mono", 19), fill=(147, 197, 253, 185))
+    f_ft = fonts.scaled("mono", 20, H, 1350)
+    fw = draw.textlength(footer, font=f_ft)
+    draw.text(((W - fw) / 2, H - 56), footer, font=f_ft, fill=(147, 197, 253, 185))
 
     return bg.convert("RGB"), hc.items
 
@@ -2378,9 +2419,9 @@ def render_gruppenkarte(
             km_s = f"{fmt_int(st.get('total_distance_km', 0))} km"
             kmw = draw.textlength(km_s, font=fonts.get("black", 25))
             draw.text((ux0 + uw - 16 - kmw, uy0 + 12), km_s, font=fonts.get("black", 25), fill=ink)
-            draw.text((ux0 + 20, uy0 + 48), f"{fmt_int(st.get('total_trips', 0))} Fahrten  •  {fmt_duration_short(st.get('total_duration_min', 0))}  •  {fmt_dec(_get_punctuality_pct(st, 6), 0)}% pünktl.", font=fonts.get("regular", 17), fill=muted)
+            draw.text((ux0 + 20, uy0 + 47), truncate_text(draw, f"{fmt_int(st.get('total_trips', 0))} Fahrten  •  {fmt_duration_short(st.get('total_duration_min', 0))}  •  {fmt_dec(_get_punctuality_pct(st, 6), 0)}% pünktl.", fonts.scaled("regular", 18, H, 1350), uw - 34), font=fonts.scaled("regular", 18, H, 1350), fill=muted)
             tl = st.get("top_line") or ("-", 0.0, 0)
-            draw.text((ux0 + 20, uy0 + 74), truncate_text(draw, f"Top-Linie: {clean_text(tl[0])}  •  {fmt_int(st.get('unique_stops', 0))} Hst.", fonts.get("bold", 17), uw - 34), font=fonts.get("bold", 17), fill=ink)
+            draw.text((ux0 + 20, uy0 + 73), truncate_text(draw, f"Top-Linie: {clean_text(tl[0])}  •  {fmt_int(st.get('unique_stops', 0))} Hst.", fonts.scaled("bold", 18, H, 1350), uw - 34), font=fonts.scaled("bold", 18, H, 1350), fill=ink)
         y_mid = y_u + 2 * uh + 24
 
     chips = [
@@ -2390,11 +2431,11 @@ def render_gruppenkarte(
     ]
     cx = t_x0 + 42
     for ch in chips:
-        cw_c = int(draw.textlength(ch, font=fonts.get("mono_bold", 18))) + 28
+        cw_c = int(draw.textlength(ch, font=fonts.scaled("mono_bold", 18, H, 1350))) + 28
         if cx + cw_c > t_x1 - 42:
             break
         draw.rounded_rectangle((cx, y_mid, cx + cw_c, y_mid + 38), radius=8, fill=(235, 229, 215, 255), outline=(180, 172, 156, 255), width=2)
-        draw.text((cx + 14, y_mid + 8), ch, font=fonts.get("mono_bold", 18), fill=ink)
+        draw.text((cx + 14, y_mid + 8), ch, font=fonts.scaled("mono_bold", 18, H, 1350), fill=ink)
         cx += cw_c + 12
 
     # Perforationslinie
@@ -2410,15 +2451,16 @@ def render_gruppenkarte(
     chart_cfg = slots.get("chart_main") or {"chart_type": "auto", "basis": "distance_km"}
     chart_res = _resolve_chart(dataset, chart_cfg, True, privacy)
     chart_box = (t_x0 + 30, cy_title - 6, t_x1 - 30, cy_title + 298)
-    draw.text((t_x0 + 42, cy_title), truncate_text(draw, chart_res["title"], fonts.get("mono_bold", 20), 460), font=fonts.get("mono_bold", 20), fill=muted)
+    draw.text((t_x0 + 42, cy_title), truncate_text(draw, chart_res["title"], fonts.scaled("mono_bold", 20, H, 1350), 460), font=fonts.scaled("mono_bold", 20, H, 1350), fill=muted)
 
     lx = t_x1 - 42
+    f_leg = fonts.scaled("bold", 18, H, 1350)
     for s_item in reversed(chart_res["series"]):
-        lbl = truncate_text(draw, s_item["label"], fonts.get("bold", 17), 115)
-        tw = int(draw.textlength(lbl, font=fonts.get("bold", 17)))
+        lbl = truncate_text(draw, s_item["label"], f_leg, 120)
+        tw = int(draw.textlength(lbl, font=f_leg))
         lx -= (tw + 28)
         draw.ellipse((lx, cy_title + 3, lx + 13, cy_title + 16), fill=(*hex_to_rgb(s_item["color_light"]), 255))
-        draw.text((lx + 18, cy_title - 1), lbl, font=fonts.get("bold", 17), fill=ink)
+        draw.text((lx + 18, cy_title - 1), lbl, font=f_leg, fill=ink)
         lx -= 10
 
     chart_x0, chart_x1 = t_x0 + 42, t_x1 - 42
@@ -2432,6 +2474,7 @@ def render_gruppenkarte(
     group_w = slot_w * 0.74
     bar_w = max(4, int((group_w - (sub_n - 1) * 3) / sub_n))
     draw.line((chart_x0, chart_y1, chart_x1, chart_y1), fill=(180, 172, 156, 255), width=2)
+    f_ax = fonts.scaled("mono_bold", 18, H, 1350)
     for m_idx, mlbl in enumerate(labels):
         gx0 = chart_x0 + m_idx * slot_w + (slot_w - group_w) / 2
         for u_idx, s_item in enumerate(series):
@@ -2440,9 +2483,9 @@ def render_gruppenkarte(
             bx0 = int(gx0 + u_idx * (bar_w + 3))
             by0 = chart_y1 - max(4, bh)
             draw.rounded_rectangle((bx0, by0, bx0 + bar_w, chart_y1 - 2), radius=4, fill=(*hex_to_rgb(s_item["color_light"]), 255))
-        lbl_fit = truncate_text(draw, mlbl, fonts.get("mono_bold", 16), int(slot_w) + 4)
-        lw_t = draw.textlength(lbl_fit, font=fonts.get("mono_bold", 16))
-        draw.text((chart_x0 + m_idx * slot_w + (slot_w - lw_t) / 2, chart_y1 + 8), lbl_fit, font=fonts.get("mono_bold", 16), fill=muted)
+        lbl_fit = truncate_text(draw, mlbl, f_ax, int(slot_w) + 4)
+        lw_t = draw.textlength(lbl_fit, font=f_ax)
+        draw.text((chart_x0 + m_idx * slot_w + (slot_w - lw_t) / 2, chart_y1 + 8), lbl_fit, font=f_ax, fill=muted)
     hc.add("chart_main", "Team-Vergleichsdiagramm", "chart", chart_box, chart_cfg)
 
     # Barcode + Rekord-Feld
@@ -2456,16 +2499,16 @@ def render_gruppenkarte(
         gb = int(rng.choice([2, 3, 5]))
         draw.rectangle((bx, bc_y, min(bc_end, bx + wb), bc_y + 76), fill=ink)
         bx += wb + gb
-    draw.text((t_x0 + 42, bc_y + 84), f"GRP-{len(users)}PAX-{int(comb.get('total_distance_km', 0)):06d}KM", font=fonts.get("mono", 17), fill=muted)
+    draw.text((t_x0 + 42, bc_y + 84), f"GRP-{len(users)}PAX-{int(comb.get('total_distance_km', 0)):06d}KM", font=fonts.scaled("mono", 18, H, 1350), fill=muted)
 
     rx = t_x0 + 476
     hl_box = (rx - 10, bc_y - 8, t_x1 - 30, bc_y + 110)
     hl_cfg = slots.get("highlight_bottom") or {"highlight_type": "longest_shared_trip"}
     hl_res = _resolve_highlight(dataset, hl_cfg, privacy, True)
-    draw.text((rx, bc_y), truncate_text(draw, hl_res["title"], fonts.get("mono_bold", 18), t_x1 - rx - 42), font=fonts.get("mono_bold", 18), fill=crimson)
-    draw.text((rx, bc_y + 26), truncate_text(draw, hl_res["main"], fonts.get("bold", 21), t_x1 - rx - 42), font=fonts.get("bold", 21), fill=ink)
-    draw.text((rx, bc_y + 56), truncate_text(draw, hl_res["sub"], fonts.get("regular", 19), t_x1 - rx - 42), font=fonts.get("regular", 19), fill=muted)
-    draw.text((rx, bc_y + 84), "traewelling.de  •  Gruppen-Recap", font=fonts.get("mono_bold", 17), fill=(0, 68, 136, 255))
+    draw.text((rx, bc_y), truncate_text(draw, hl_res["title"], fonts.scaled("mono_bold", 18, H, 1350), t_x1 - rx - 42), font=fonts.scaled("mono_bold", 18, H, 1350), fill=crimson)
+    draw.text((rx, bc_y + 26), truncate_text(draw, hl_res["main"], fonts.scaled("bold", 21, H, 1350), t_x1 - rx - 42), font=fonts.scaled("bold", 21, H, 1350), fill=ink)
+    draw.text((rx, bc_y + 56), truncate_text(draw, hl_res["sub"], fonts.scaled("regular", 19, H, 1350), t_x1 - rx - 42), font=fonts.scaled("regular", 19, H, 1350), fill=muted)
+    draw.text((rx, bc_y + 84), "traewelling.de  •  Gruppen-Recap", font=fonts.scaled("mono_bold", 18, H, 1350), fill=(0, 68, 136, 255))
     hc.add("highlight_bottom", "Gruppen-Rekord", "highlight", hl_box, hl_cfg)
 
     return bg.convert("RGB"), hc.items
@@ -2636,23 +2679,23 @@ def render_bento_team_light(
     ll_res = _resolve_list(dataset, ll_cfg, privacy, True)
     lr_res = _resolve_list(dataset, lr_cfg, privacy, True)
 
-    draw.text((pad + 32, y6 + 24), truncate_text(draw, ll_res["title"], fonts.get("bold", 20), half_w - 64), font=fonts.get("bold", 20), fill=(*primary, 255))
+    draw.text((pad + 32, y6 + 24), truncate_text(draw, ll_res["title"], fonts.scaled("bold", 21, H, 1920), half_w - 64), font=fonts.scaled("bold", 21, H, 1920), fill=(*primary, 255))
     max_rows = max(3, min(5, (h6 - 80) // 58))
     for i, it in enumerate(ll_res["items"][:max_rows]):
         ry = y6 + 68 + i * 58
-        draw.text((pad + 32, ry), truncate_text(draw, f"{i + 1}. {it['label']}", fonts.get("bold", 21), half_w - 125), font=fonts.get("bold", 21), fill=ink)
-        tsw = draw.textlength(it["val_str"], font=fonts.get("black", 21))
-        draw.text((mid_x - 26 - tsw, ry), it["val_str"], font=fonts.get("black", 21), fill=(*primary, 255))
-        draw.text((pad + 52, ry + 27), truncate_text(draw, it.get("sub") or "", fonts.get("regular", 17), half_w - 84), font=fonts.get("regular", 17), fill=muted)
+        draw.text((pad + 32, ry), truncate_text(draw, f"{i + 1}. {it['label']}", fonts.scaled("bold", 21, H, 1920), half_w - 125), font=fonts.scaled("bold", 21, H, 1920), fill=ink)
+        tsw = draw.textlength(it["val_str"], font=fonts.scaled("black", 21, H, 1920))
+        draw.text((mid_x - 26 - tsw, ry), it["val_str"], font=fonts.scaled("black", 21, H, 1920), fill=(*primary, 255))
+        draw.text((pad + 52, ry + 27), truncate_text(draw, it.get("sub") or "", fonts.scaled("regular", 18, H, 1920), half_w - 84), font=fonts.scaled("regular", 18, H, 1920), fill=muted)
     hc.add("list_left", "Linke Team-Liste", "list", (pad, y6, mid_x, y6 + h6), ll_cfg)
 
-    draw.text((mid_x + 30, y6 + 24), truncate_text(draw, lr_res["title"], fonts.get("bold", 20), half_w - 60), font=fonts.get("bold", 20), fill=(*primary, 255))
+    draw.text((mid_x + 30, y6 + 24), truncate_text(draw, lr_res["title"], fonts.scaled("bold", 21, H, 1920), half_w - 60), font=fonts.scaled("bold", 21, H, 1920), fill=(*primary, 255))
     for i, it in enumerate(lr_res["items"][:max_rows]):
         ry = y6 + 68 + i * 58
-        draw.text((mid_x + 30, ry), truncate_text(draw, f"{i + 1}. {it['label']}", fonts.get("bold", 21), half_w - 150), font=fonts.get("bold", 21), fill=ink)
-        ksw = draw.textlength(it["val_str"], font=fonts.get("black", 20))
-        draw.text((W - pad - 30 - ksw, ry), it["val_str"], font=fonts.get("black", 20), fill=(*accent, 255))
-        draw.text((mid_x + 50, ry + 27), truncate_text(draw, it.get("sub") or "", fonts.get("regular", 17), half_w - 82), font=fonts.get("regular", 17), fill=muted)
+        draw.text((mid_x + 30, ry), truncate_text(draw, f"{i + 1}. {it['label']}", fonts.scaled("bold", 21, H, 1920), half_w - 150), font=fonts.scaled("bold", 21, H, 1920), fill=ink)
+        ksw = draw.textlength(it["val_str"], font=fonts.scaled("black", 20, H, 1920))
+        draw.text((W - pad - 30 - ksw, ry), it["val_str"], font=fonts.scaled("black", 20, H, 1920), fill=(*accent, 255))
+        draw.text((mid_x + 50, ry + 27), truncate_text(draw, it.get("sub") or "", fonts.scaled("regular", 18, H, 1920), half_w - 82), font=fonts.scaled("regular", 18, H, 1920), fill=muted)
     hc.add("list_right", "Rechte Team-Liste", "list", (mid_x, y6, W - pad, y6 + h6), lr_cfg)
 
     ft = f"traewelling.de  •  Team-Recap ({hdr_users})"

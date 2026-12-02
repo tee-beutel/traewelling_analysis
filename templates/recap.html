@@ -237,6 +237,7 @@
         .preview-stage {
             position: relative;
             display: inline-block;
+            width: fit-content;
             max-width: 100%;
             line-height: 0;
             border-radius: 8px;
@@ -246,14 +247,17 @@
         #recapPreviewImg {
             display: block;
             max-width: 100%;
-            max-height: 78vh;
+            max-height: 75vh;
             width: auto;
             height: auto;
             user-select: none;
         }
         .hotspot-layer {
             position: absolute;
-            inset: 0;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
             pointer-events: none;
         }
         .hotspot-layer.active { pointer-events: auto; }
@@ -265,9 +269,11 @@
             transition: background 0.14s, border-color 0.14s, box-shadow 0.14s;
             background: transparent;
             padding: 0;
+            -webkit-tap-highlight-color: transparent;
         }
         .hotspot-layer.active .recap-hotspot:hover,
-        .hotspot-layer.active .recap-hotspot:focus-visible {
+        .hotspot-layer.active .recap-hotspot:focus-visible,
+        .hotspot-layer.active .recap-hotspot.is-editing {
             border-color: #38bdf8;
             background: rgba(56, 189, 248, 0.16);
             box-shadow: 0 0 0 2px rgba(0, 68, 136, 0.45);
@@ -292,18 +298,25 @@
             box-shadow: 0 2px 6px rgba(0,0,0,0.35);
         }
         .hotspot-layer.active .recap-hotspot:hover .hotspot-badge,
-        .hotspot-layer.active .recap-hotspot:focus-visible .hotspot-badge {
+        .hotspot-layer.active .recap-hotspot:focus-visible .hotspot-badge,
+        .hotspot-layer.active .recap-hotspot.is-editing .hotspot-badge {
             opacity: 1;
             transform: translateY(0);
         }
         @media (hover: none) {
             .hotspot-layer.active .recap-hotspot {
-                border-color: rgba(56, 189, 248, 0.42);
+                border-color: rgba(56, 189, 248, 0.30);
             }
             .hotspot-layer.active .hotspot-badge {
-                opacity: 0.88;
+                opacity: 0;
                 font-size: 10px;
                 padding: 2px 6px;
+            }
+            .hotspot-layer.active .recap-hotspot:active .hotspot-badge,
+            .hotspot-layer.active .recap-hotspot:focus-visible .hotspot-badge,
+            .hotspot-layer.active .recap-hotspot.is-editing .hotspot-badge {
+                opacity: 1;
+                transform: translateY(0);
             }
         }
 
@@ -677,6 +690,20 @@
         document.getElementById('recapStartDate').addEventListener('change', () => onDateInputChanged());
         document.getElementById('recapEndDate').addEventListener('change', () => onDateInputChanged());
 
+        const previewImg = document.getElementById('recapPreviewImg');
+        if (previewImg) {
+            previewImg.addEventListener('load', () => {
+                if (currentHotspots.length > 0) renderHotspots();
+            });
+        }
+        let resizeTimer = null;
+        window.addEventListener('resize', () => {
+            if (resizeTimer) clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(() => {
+                if (currentHotspots.length > 0) renderHotspots();
+            }, 90);
+        });
+
         syncActiveDesignForUserCount();
         renderDesignGallery();
         updateUserBadges();
@@ -930,8 +957,9 @@
                 return;
             }
             currentPreviewInfo = data;
-            document.getElementById('recapPreviewImg').src = data.image_data_url;
             currentHotspots = Array.isArray(data.hotspots) ? data.hotspots : [];
+            const previewImg = document.getElementById('recapPreviewImg');
+            previewImg.src = data.image_data_url;
             renderHotspots();
 
             const dMeta = RECAP_DESIGNS[data.design_id] || {};
@@ -962,11 +990,22 @@
 
     function renderHotspots() {
         const layer = document.getElementById('hotspotOverlayLayer');
+        const img = document.getElementById('recapPreviewImg');
+        if (img && img.clientWidth > 0 && img.clientHeight > 0) {
+            layer.style.width = `${img.clientWidth}px`;
+            layer.style.height = `${img.clientHeight}px`;
+        } else {
+            layer.style.width = '100%';
+            layer.style.height = '100%';
+        }
         layer.innerHTML = '';
         currentHotspots.forEach(hs => {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'recap-hotspot';
+            if (editingHotspot && editingHotspot.slot_id === hs.slot_id) {
+                btn.classList.add('is-editing');
+            }
             btn.style.left = `${hs.x_pct}%`;
             btn.style.top = `${hs.y_pct}%`;
             btn.style.width = `${hs.w_pct}%`;
@@ -987,6 +1026,10 @@
     }
 
     function openSlotEditor(hs, clickEvent) {
+        document.querySelectorAll('.recap-hotspot.is-editing').forEach(el => el.classList.remove('is-editing'));
+        if (clickEvent && clickEvent.currentTarget && clickEvent.currentTarget.classList) {
+            clickEvent.currentTarget.classList.add('is-editing');
+        }
         editingHotspot = hs;
         const pop = document.getElementById('slotPopover');
         const backdrop = document.getElementById('slotBackdrop');
@@ -1367,6 +1410,7 @@
     }
 
     function closeSlotEditor() {
+        document.querySelectorAll('.recap-hotspot.is-editing').forEach(el => el.classList.remove('is-editing'));
         document.getElementById('slotBackdrop').classList.remove('active');
         document.getElementById('slotPopover').classList.remove('active');
         editingHotspot = null;
@@ -1410,25 +1454,59 @@
                 return;
             }
 
-            if (mode === 'share' && navigator.share && navigator.canShare) {
+            const dlUrl = escapeHtml(data.download_url);
+            const viewUrl = escapeHtml(data.view_url);
+            const fnameEsc = escapeHtml(data.filename);
+            const quickLinksHtml =
+                ` <a href="${dlUrl}" download="${fnameEsc}" style="color:inherit; font-weight:700; text-decoration:underline; margin-left:6px;">📥 PNG herunterladen</a>` +
+                ` · <a href="${viewUrl}" target="_blank" style="color:inherit; font-weight:700; text-decoration:underline;">🖼️ Bild öffnen</a>`;
+
+            if (mode === 'share') {
+                const canWebShare = Boolean(window.isSecureContext && typeof navigator.share === 'function');
+                if (!canWebShare) {
+                    const reason = !window.isSecureContext
+                        ? 'ℹ️ Direktes Teilen über <code>navigator.share</code> benötigt <strong>HTTPS</strong> (oder <code>localhost</code>). Das Bild wurde dennoch erstellt und im Dashboard gespeichert:'
+                        : 'ℹ️ Dein Browser unterstützt kein direktes Web-Teilen. Das Bild wurde im Dashboard unter <strong>Social-Media Recaps</strong> gespeichert:';
+                    showToast(`${reason}<br>${quickLinksHtml}`, 'info', true);
+                    return;
+                }
+
                 try {
                     const imgResp = await fetch(data.download_url);
                     const blob = await imgResp.blob();
                     const file = new File([blob], data.filename, { type: 'image/png' });
-                    if (navigator.canShare({ files: [file] })) {
+                    if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
                         await navigator.share({
                             files: [file],
                             title: 'Mein Träwelling Recap',
                             text: `${data.period_label} (${data.date_range_str})`,
                         });
-                        showToast(`✅ Recap geteilt und im Dashboard unter „Social-Media Recaps“ gespeichert: <a href="${data.view_url}" target="_blank" style="color:inherit; font-weight:700;">Ansehen</a>`, 'success', true);
+                        showToast(`✅ Recap geteilt und im Dashboard unter „Social-Media Recaps“ gespeichert: <a href="${viewUrl}" target="_blank" style="color:inherit; font-weight:700;">Ansehen</a>`, 'success', true);
                         return;
                     }
-                } catch (shareErr) {
-                    if (shareErr && shareErr.name === 'AbortError') {
-                        showToast('ℹ️ Teilen abgebrochen. Das Bild wurde dennoch im Dashboard gespeichert.', 'info');
+                } catch (fileShareErr) {
+                    if (fileShareErr && fileShareErr.name === 'AbortError') {
+                        showToast('ℹ️ Teilen abgebrochen. Das Bild wurde dennoch im Dashboard gespeichert:' + quickLinksHtml, 'info', true);
                         return;
                     }
+                }
+
+                try {
+                    const absViewUrl = new URL(data.view_url, window.location.origin).href;
+                    await navigator.share({
+                        title: 'Mein Träwelling Recap',
+                        text: `${data.period_label} (${data.date_range_str})`,
+                        url: absViewUrl,
+                    });
+                    showToast(`✅ Recap-Link geteilt und im Dashboard unter „Social-Media Recaps“ gespeichert.${quickLinksHtml}`, 'success', true);
+                    return;
+                } catch (urlShareErr) {
+                    if (urlShareErr && urlShareErr.name === 'AbortError') {
+                        showToast('ℹ️ Teilen abgebrochen. Das Bild wurde dennoch im Dashboard gespeichert:' + quickLinksHtml, 'info', true);
+                        return;
+                    }
+                    showToast(`ℹ️ Direktes Datei-/Link-Teilen wird von diesem Gerät/Browser nicht vollständig unterstützt. Das Bild liegt im Dashboard bereit:${quickLinksHtml}`, 'info', true);
+                    return;
                 }
             }
 
@@ -1440,7 +1518,7 @@
             a.remove();
 
             showToast(
-                `✅ PNG erstellt &amp; im Dashboard unter <strong>Social-Media Recaps</strong> gespeichert! <a href="${data.view_url}" target="_blank" style="color:inherit; font-weight:700; text-decoration:underline;">Bild öffnen</a>`,
+                `✅ PNG erstellt &amp; im Dashboard unter <strong>Social-Media Recaps</strong> gespeichert! <a href="${viewUrl}" target="_blank" style="color:inherit; font-weight:700; text-decoration:underline;">Bild öffnen</a>`,
                 'success',
                 true
             );
