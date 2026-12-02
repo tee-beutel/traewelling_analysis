@@ -1456,56 +1456,54 @@
 
             const dlUrl = escapeHtml(data.download_url);
             const viewUrl = escapeHtml(data.view_url);
-            const fnameEsc = escapeHtml(data.filename);
-            const quickLinksHtml =
-                ` <a href="${dlUrl}" download="${fnameEsc}" style="color:inherit; font-weight:700; text-decoration:underline; margin-left:6px;">📥 PNG herunterladen</a>` +
-                ` · <a href="${viewUrl}" target="_blank" style="color:inherit; font-weight:700; text-decoration:underline;">🖼️ Bild öffnen</a>`;
 
             if (mode === 'share') {
-                const canWebShare = Boolean(window.isSecureContext && typeof navigator.share === 'function');
-                if (!canWebShare) {
-                    const reason = !window.isSecureContext
-                        ? 'ℹ️ Direktes Teilen über <code>navigator.share</code> benötigt <strong>HTTPS</strong> (oder <code>localhost</code>). Das Bild wurde dennoch erstellt und im Dashboard gespeichert:'
-                        : 'ℹ️ Dein Browser unterstützt kein direktes Web-Teilen. Das Bild wurde im Dashboard unter <strong>Social-Media Recaps</strong> gespeichert:';
-                    showToast(`${reason}<br>${quickLinksHtml}`, 'info', true);
+                if (!window.isSecureContext || typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+                    showToast(
+                        'ℹ️ Direktes Bild-Teilen ist hier nicht verfügbar. Nutze <a href="' + dlUrl + '" style="color:inherit; font-weight:700; text-decoration:underline;">PNG herunterladen</a>.',
+                        'info',
+                        true
+                    );
                     return;
                 }
-
                 try {
-                    const imgResp = await fetch(data.download_url);
-                    const blob = await imgResp.blob();
-                    const file = new File([blob], data.filename, { type: 'image/png' });
-                    if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
-                        await navigator.share({
-                            files: [file],
-                            title: 'Mein Träwelling Recap',
-                            text: `${data.period_label} (${data.date_range_str})`,
-                        });
-                        showToast(`✅ Recap geteilt und im Dashboard unter „Social-Media Recaps“ gespeichert: <a href="${viewUrl}" target="_blank" style="color:inherit; font-weight:700;">Ansehen</a>`, 'success', true);
+                    const imgResp = await fetch(data.download_url, { credentials: 'same-origin' });
+                    if (!imgResp.ok) {
+                        throw new Error('HTTP ' + imgResp.status);
+                    }
+                    const rawBlob = await imgResp.blob();
+                    const pngBlob = new Blob([rawBlob], { type: 'image/png' });
+                    const file = new File([pngBlob], data.filename, { type: 'image/png' });
+
+                    if (!navigator.canShare({ files: [file] })) {
+                        showToast(
+                            'ℹ️ Dein Browser erlaubt kein direktes Teilen von Bilddateien. Nutze <a href="' + dlUrl + '" style="color:inherit; font-weight:700; text-decoration:underline;">PNG herunterladen</a>.',
+                            'info',
+                            true
+                        );
                         return;
                     }
-                } catch (fileShareErr) {
-                    if (fileShareErr && fileShareErr.name === 'AbortError') {
-                        showToast('ℹ️ Teilen abgebrochen. Das Bild wurde dennoch im Dashboard gespeichert:' + quickLinksHtml, 'info', true);
-                        return;
-                    }
-                }
 
-                try {
-                    const absViewUrl = new URL(data.view_url, window.location.origin).href;
                     await navigator.share({
-                        title: 'Mein Träwelling Recap',
-                        text: `${data.period_label} (${data.date_range_str})`,
-                        url: absViewUrl,
+                        files: [file],
+                        title: 'Mein Träwelling Recap'
                     });
-                    showToast(`✅ Recap-Link geteilt und im Dashboard unter „Social-Media Recaps“ gespeichert.${quickLinksHtml}`, 'success', true);
+                    showToast(
+                        `✅ Bild geteilt &amp; im Dashboard gespeichert: <a href="${viewUrl}" target="_blank" style="color:inherit; font-weight:700; text-decoration:underline;">Ansehen</a>`,
+                        'success',
+                        true
+                    );
                     return;
-                } catch (urlShareErr) {
-                    if (urlShareErr && urlShareErr.name === 'AbortError') {
-                        showToast('ℹ️ Teilen abgebrochen. Das Bild wurde dennoch im Dashboard gespeichert:' + quickLinksHtml, 'info', true);
+                } catch (shareErr) {
+                    if (shareErr && shareErr.name === 'AbortError') {
+                        showToast('ℹ️ Teilen abgebrochen. Das Bild ist im Dashboard gespeichert.', 'info');
                         return;
                     }
-                    showToast(`ℹ️ Direktes Datei-/Link-Teilen wird von diesem Gerät/Browser nicht vollständig unterstützt. Das Bild liegt im Dashboard bereit:${quickLinksHtml}`, 'info', true);
+                    showToast(
+                        '⚠️ Bild konnte nicht direkt geteilt werden (' + escapeHtml(shareErr.message || 'Fehler') + '). Nutze <a href="' + dlUrl + '" style="color:inherit; font-weight:700; text-decoration:underline;">PNG herunterladen</a>.',
+                        'error',
+                        true
+                    );
                     return;
                 }
             }
