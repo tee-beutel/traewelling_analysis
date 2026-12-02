@@ -1318,7 +1318,7 @@
         if (meta.supports_threshold) {
             const curThr = Number((prefillCfg && prefillCfg.threshold) || 6);
             wrap.innerHTML = `
-                <label class="field-label" for="editGaugeThreshold">Pünktlichkeits-Grenze</label>
+                <label class="field-label" for="editGaugeThreshold">Zentrumswert (Pünktlichkeits-Grenze)</label>
                 <select id="editGaugeThreshold" class="form-control">
                     <option value="0" ${curThr === 0 ? 'selected' : ''}>Exakt pünktlich (<= 0 Min.)</option>
                     <option value="3" ${curThr === 3 ? 'selected' : ''}>Streng (< 3 Min.)</option>

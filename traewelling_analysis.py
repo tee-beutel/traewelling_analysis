@@ -9899,6 +9899,28 @@ def _recap_de_date(iso_str: str) -> str:
         return str(iso_str or "")
 
 
+_RECAP_MONTH_NAMES_DE = (
+    "Januar", "Februar", "März", "April", "Mai", "Juni",
+    "Juli", "August", "September", "Oktober", "November", "Dezember",
+)
+
+
+def _recap_exact_month_label(start_date: str, end_date: str) -> str | None:
+    if not start_date or not end_date:
+        return None
+    try:
+        import calendar
+        sd = datetime.strptime(str(start_date)[:10], "%Y-%m-%d")
+        ed = datetime.strptime(str(end_date)[:10], "%Y-%m-%d")
+    except Exception:
+        return None
+    if sd.year == ed.year and sd.month == ed.month and sd.day == 1:
+        last_day = calendar.monthrange(sd.year, sd.month)[1]
+        if ed.day == last_day:
+            return f"{_RECAP_MONTH_NAMES_DE[sd.month - 1]} {sd.year}"
+    return None
+
+
 def _recap_calc_effective_months(start_date: str, end_date: str, min_d: str, max_d: str) -> int:
     s_iso = (start_date or min_d or "")[:10]
     e_iso = (end_date or max_d or "")[:10]
@@ -9973,6 +9995,7 @@ def _recap_agg_user_stats(
     delay_sum = 0.0
     pos_delay_sum = 0.0
     p_le0 = p_lt3 = p_lt6 = p_lt15 = 0
+    b_early = b_ontime = b_le3 = b_le6 = b_le15 = b_le60 = b_gt60 = 0
     night_owl_cnt = 0
     lines_set: set[str] = set()
     ops_set: set[str] = set()
@@ -10048,6 +10071,21 @@ def _recap_agg_user_stats(
             if ad < 15:
                 p_lt15 += 1
 
+            if ad < 0:
+                b_early += 1
+            elif ad == 0:
+                b_ontime += 1
+            elif ad <= 3:
+                b_le3 += 1
+            elif ad <= 6:
+                b_le6 += 1
+            elif ad <= 15:
+                b_le15 += 1
+            elif ad <= 60:
+                b_le60 += 1
+            else:
+                b_gt60 += 1
+
     dist_km = total_dist_m / 1000.0
     straight_km = total_straight_m / 1000.0
     avg_speed = (dist_km / (total_dur_min / 60.0)) if total_dur_min > 0 else 0.0
@@ -10062,6 +10100,15 @@ def _recap_agg_user_stats(
         "6": (100.0 * p_lt6 / rt_cnt) if rt_cnt > 0 else 0.0,
         "15": (100.0 * p_lt15 / rt_cnt) if rt_cnt > 0 else 0.0,
     }
+    punctuality_buckets = [
+        {"id": "early", "label": "Verfrüht", "count": b_early, "pct": round((100.0 * b_early / rt_cnt) if rt_cnt > 0 else 0.0, 4), "color": "#06B6D4"},
+        {"id": "ontime", "label": "Pünktlich", "count": b_ontime, "pct": round((100.0 * b_ontime / rt_cnt) if rt_cnt > 0 else 0.0, 4), "color": "#16A34A"},
+        {"id": "le3", "label": "<= 3 min", "count": b_le3, "pct": round((100.0 * b_le3 / rt_cnt) if rt_cnt > 0 else 0.0, 4), "color": "#84CC16"},
+        {"id": "le6", "label": "<= 6 min", "count": b_le6, "pct": round((100.0 * b_le6 / rt_cnt) if rt_cnt > 0 else 0.0, 4), "color": "#EAB308"},
+        {"id": "le15", "label": "<= 15 min", "count": b_le15, "pct": round((100.0 * b_le15 / rt_cnt) if rt_cnt > 0 else 0.0, 4), "color": "#F97316"},
+        {"id": "le60", "label": "<= 60 min", "count": b_le60, "pct": round((100.0 * b_le60 / rt_cnt) if rt_cnt > 0 else 0.0, 4), "color": "#EF4444"},
+        {"id": "gt60", "label": "> 60 min", "count": b_gt60, "pct": round((100.0 * b_gt60 / rt_cnt) if rt_cnt > 0 else 0.0, 4), "color": "#9333EA"},
+    ]
     eco_km = sum(v["km"] for k, v in cat_agg.items() if k not in ("Igitt ein Flugzeug", "Taxi"))
     co2_saved_kg = eco_km * 0.120
 
@@ -10105,6 +10152,7 @@ def _recap_agg_user_stats(
         "avg_arrival_delay": round(avg_delay, 2),
         "total_positive_delay_min": int(round(pos_delay_sum)),
         "punctuality_by_threshold": p_map,
+        "punctuality_buckets": punctuality_buckets,
         "punctual_under_6_pct": round(p_map["6"], 2),
         "action_radius_km": action_radius,
         "tracking_gap_km": round(tracking_gap_km, 1),
@@ -10279,15 +10327,20 @@ def build_recap_dataset(
         eff_min_d = start_date[:10] if start_date else min_trip_d
         eff_max_d = end_date[:10] if end_date else max_trip_d
         date_range_str = f"{_recap_de_date(eff_min_d)} – {_recap_de_date(eff_max_d)}" if (eff_min_d and eff_max_d) else "Gesamter Zeitraum"
+        exact_month_lbl = _recap_exact_month_label(start_date, end_date)
         if len(clean_users) >= 2:
-            if start_date and end_date and start_date[:4] == end_date[:4] and start_date.endswith("-01-01") and end_date.endswith("-12-31"):
+            if exact_month_lbl:
+                period_label = f"Team Recap {exact_month_lbl}"
+            elif start_date and end_date and start_date[:4] == end_date[:4] and start_date.endswith("-01-01") and end_date.endswith("-12-31"):
                 period_label = f"TEAM RECAP {start_date[:4]}"
             elif start_date or end_date:
                 period_label = "TEAM RECAP"
             else:
                 period_label = "ALL-TIME TEAM RECAP"
         else:
-            if start_date and end_date and start_date[:4] == end_date[:4] and start_date.endswith("-01-01") and end_date.endswith("-12-31"):
+            if exact_month_lbl:
+                period_label = f"Recap {exact_month_lbl}"
+            elif start_date and end_date and start_date[:4] == end_date[:4] and start_date.endswith("-01-01") and end_date.endswith("-12-31"):
                 period_label = f"RECAP {start_date[:4]}"
             elif start_date or end_date:
                 period_label = "RECAP"

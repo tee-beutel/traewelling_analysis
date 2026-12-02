@@ -345,6 +345,58 @@ def draw_donut_gauge(
     canvas.alpha_composite(resized, (center[0] - resized.width // 2, center[1] - resized.height // 2))
 
 
+def draw_multi_donut_gauge(
+    canvas: Image.Image,
+    center: tuple[int, int],
+    radius: int,
+    thickness: int,
+    segments: list[dict[str, Any]],
+    bg_color: tuple[int, int, int, int],
+    sep_color: tuple[int, int, int, int] = (255, 255, 255, 255),
+) -> None:
+    ss = 4
+    size = (radius * 2 + 12) * ss
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    pad = 6 * ss
+    outer_bbox = (pad, pad, size - pad, size - pad)
+    inner_pad = pad + thickness * ss
+    inner_bbox = (inner_pad, inner_pad, size - inner_pad, size - inner_pad)
+
+    d.ellipse(outer_bbox, fill=bg_color)
+
+    active = [s for s in segments if float(s.get("pct") or 0.0) > 0.0]
+    total_pct = sum(float(s.get("pct") or 0.0) for s in active)
+    if total_pct > 0.0:
+        cur_deg = -90.0
+        sweeps: list[float] = []
+        starts: list[float] = []
+        for idx, seg in enumerate(active):
+            val = float(seg.get("pct") or 0.0)
+            sweep = (val / total_pct) * 360.0
+            end_deg = 270.0 if idx == len(active) - 1 else (cur_deg + sweep)
+            rgb = hex_to_rgb(str(seg.get("color") or "#64748B"))
+            d.pieslice(outer_bbox, start=cur_deg, end=end_deg, fill=(*rgb, 255))
+            starts.append(cur_deg)
+            sweeps.append(sweep)
+            cur_deg = end_deg
+        if len(active) > 1:
+            cx_i = cy_i = size // 2
+            r_out = (size - 2 * pad) / 2.0 + 1
+            for idx, deg in enumerate(starts):
+                prev_sw = sweeps[idx - 1]
+                curr_sw = sweeps[idx]
+                if prev_sw >= 4.0 and curr_sw >= 4.0:
+                    rad = math.radians(deg)
+                    x2 = cx_i + math.cos(rad) * r_out
+                    y2 = cy_i + math.sin(rad) * r_out
+                    d.line((cx_i, cy_i, x2, y2), fill=sep_color, width=1 * ss)
+
+    d.ellipse(inner_bbox, fill=(0, 0, 0, 0))
+    resized = img.resize((size // ss, size // ss), Image.Resampling.LANCZOS)
+    canvas.alpha_composite(resized, (center[0] - resized.width // 2, center[1] - resized.height // 2))
+
+
 def draw_dual_ring_node(
     canvas: Image.Image,
     center: tuple[float, float],
@@ -943,13 +995,19 @@ def _resolve_gauge_or_bars(
 
     if metric in ("punctuality", "punctuality_donut"):
         pct = _get_punctuality_pct(stats, threshold)
-        t_lbl = "<= 0 MIN." if threshold == 0 else f"< {threshold} MIN."
+        t_lbl = "<= 0 min" if threshold == 0 else f"< {threshold} min"
+        avg_d = float(stats.get("avg_arrival_delay", 0.0) or 0.0)
+        sign = "+" if avg_d > 0 else ""
+        buckets = list(stats.get("punctuality_buckets") or [])
         return {
             "mode": "donut",
-            "title": f"PÜNKTLICHKEIT ({t_lbl})",
+            "title": "PÜNKTLICHKEIT",
             "pct": pct,
-            "sub": f"Ø +{fmt_dec(stats.get('avg_arrival_delay', 0.0), 1)} min",
+            "center_sub": t_lbl,
+            "sub": f"Ø {sign}{fmt_dec(avg_d, 1)} min",
+            "realtime_count": int(stats.get("realtime_count", 0) or 0),
             "fg": (16, 163, 102),
+            "segments": buckets,
         }
 
     if metric in ("realtime", "realtime_donut"):
@@ -1090,10 +1148,39 @@ def render_midnight_story(
     bar_y0, bar_y1 = y_cat + 76, y_cat + 114
     bar_w = bar_x1 - bar_x0
     if cat_res["mode"] == "donut":
-        pct = cat_res["pct"]
-        draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=12, fill=(255, 255, 255, 26))
-        draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + max(18, int(bar_w * pct / 100.0)), bar_y1), radius=12, fill=(*cat_res["fg"], 240))
-        draw.text((bar_x0, y_cat + 136), f"{fmt_dec(pct, 1)} %   •   {cat_res['sub']}", font=fonts.get("bold", 28), fill=(255, 255, 255, 255))
+        segs = cat_res.get("segments") or []
+        if segs:
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=12, fill=(255, 255, 255, 26))
+            active_segs = [s for s in segs if float(s.get("pct") or 0.0) > 0.0]
+            seg_tot = sum(float(s.get("pct") or 0.0) for s in active_segs) or 1.0
+            cur_x = bar_x0
+            for i, s in enumerate(active_segs):
+                seg_w = int(round(bar_w * (float(s["pct"]) / seg_tot))) if i < len(active_segs) - 1 else (bar_x1 - cur_x)
+                if seg_w <= 2:
+                    continue
+                rgb = hex_to_rgb(str(s.get("color") or "#64748B"))
+                draw.rounded_rectangle((cur_x, bar_y0, min(bar_x1, cur_x + seg_w - 3), bar_y1), radius=10, fill=(*rgb, 255))
+                cur_x += seg_w
+            lx, ly = bar_x0, y_cat + 132
+            for s in segs:
+                cnt_s = int(s.get("count") or 0)
+                pct_s = float(s.get("pct") or 0.0)
+                pstr = "0%" if cnt_s <= 0 else ("<0,1%" if pct_s < 0.1 else f"{fmt_dec(pct_s, 1)}%")
+                txt = f"{s['label']} {pstr}"
+                tw = int(draw.textlength(txt, font=fonts.get("medium", 21))) + 34
+                if lx + tw > bar_x1:
+                    lx, ly = bar_x0, ly + 36
+                    if ly > y_cat + 188:
+                        break
+                rgb = hex_to_rgb(str(s.get("color") or "#64748B"))
+                draw.ellipse((lx, ly + 5, lx + 15, ly + 20), fill=(*rgb, 255))
+                draw.text((lx + 22, ly), txt, font=fonts.get("medium", 21), fill=(226, 232, 240, 255))
+                lx += tw + 10
+        else:
+            pct = cat_res["pct"]
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=12, fill=(255, 255, 255, 26))
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + max(18, int(bar_w * pct / 100.0)), bar_y1), radius=12, fill=(*cat_res["fg"], 240))
+            draw.text((bar_x0, y_cat + 136), f"{fmt_dec(pct, 1)} %   •   {cat_res['sub']}", font=fonts.get("bold", 28), fill=(255, 255, 255, 255))
     else:
         shown_cats = (cat_res.get("bars") or [])[:5]
         cat_total = sum(v for _, v, _ in shown_cats) or 1.0
@@ -1200,7 +1287,15 @@ def render_bahnhofstafel(
 
     draw.rectangle((0, 0, W, 220), fill=(0, 25, 58, 255))
     draw.rectangle((0, 220, W, 228), fill=(255, 255, 255, 220))
-    draw.text((54, 34), "Abfahrt  /  Jahresrecap", font=fonts.scaled("black", 50, H, 1350), fill=(255, 255, 255, 255))
+    pl = str(dataset.get("period_label") or "")
+    if pl.startswith("Recap "):
+        tafel_title = f"Abfahrt  /  {pl}"
+    elif pl.startswith("RECAP ") and len(pl) == 10:
+        tafel_title = "Abfahrt  /  Jahresrecap"
+    else:
+        tafel_title = "Abfahrt  /  Reise-Recap"
+    f_tafel_hdr = fonts.scaled("black", 46 if pl.startswith("Recap ") else 50, H, 1350)
+    draw.text((54, 34), truncate_text(draw, tafel_title, f_tafel_hdr, 800), font=f_tafel_hdr, fill=(255, 255, 255, 255))
     draw.text((54, 104), truncate_text(draw, subtitle, fonts.scaled("bold", 34, H, 1350), 760), font=fonts.scaled("bold", 34, H, 1350), fill=(255, 214, 0, 255))
     draw.text((54, 158), truncate_text(draw, f"Zeitraum: {dataset['date_range_str']}   •   {dataset['period_label']}", fonts.scaled("mono", 22, H, 1350), 760), font=fonts.scaled("mono", 22, H, 1350), fill=(186, 212, 245, 255))
     draw_station_clock(bg, (W - 115, 110), radius=68, hour=10, minute=10)
@@ -1328,7 +1423,9 @@ def render_fahrkarte(
 
     draw.rounded_rectangle((t_x0, t_y0, t_x1, t_y0 + 132), radius=28, fill=crimson)
     draw.rectangle((t_x0, t_y0 + 92, t_x1, t_y0 + 132), fill=crimson)
-    draw.text((t_x0 + 44, t_y0 + 26), "FAHRKARTE  //  REISE-RECAP", font=fonts.get("black", 38), fill=(255, 255, 255, 255))
+    pl_fk = str(dataset.get("period_label") or "")
+    fk_title = f"FAHRKARTE  //  {pl_fk.upper()}" if pl_fk.startswith("Recap ") else "FAHRKARTE  //  REISE-RECAP"
+    draw.text((t_x0 + 44, t_y0 + 26), truncate_text(draw, fk_title, fonts.get("black", 38), t_x1 - t_x0 - 88), font=fonts.get("black", 38), fill=(255, 255, 255, 255))
     draw.text((t_x0 + 44, t_y0 + 80), truncate_text(draw, f"INHABER: {handle.upper()}   •   GÜLTIG: {dataset['date_range_str']}", fonts.get("mono_bold", 21), t_x1 - t_x0 - 88), font=fonts.get("mono_bold", 21), fill=(255, 232, 235, 255))
 
     if int(stats.get("total_trips", 0)) == 0:
@@ -1736,8 +1833,49 @@ def render_bento_light(
 
     def _render_bento_gauge_or_bars(box_x0: int, res: dict[str, Any]) -> None:
         d_local = ImageDraw.Draw(bg, "RGBA")
-        d_local.text((box_x0 + 32, y5 + 26), truncate_text(d_local, res["title"], fonts.get("bold", 21), half_w - 64), font=fonts.get("bold", 21), fill=(*primary, 255))
-        if res["mode"] == "donut":
+        segs = res.get("segments") or []
+        if res["mode"] == "donut" and segs:
+            d_local.text((box_x0 + 26, y5 + 24), truncate_text(d_local, res["title"], fonts.get("bold", 21), half_w - 140), font=fonts.get("bold", 21), fill=(*primary, 255))
+            rt_lbl = f"{fmt_int(res.get('realtime_count', 0))} Live"
+            f_rt = fonts.get("medium", 18)
+            rtw = d_local.textlength(rt_lbl, font=f_rt)
+            d_local.text((box_x0 + half_w - 24 - rtw, y5 + 26), rt_lbl, font=f_rt, fill=muted)
+
+            gc = (box_x0 + 104, y5 + 166)
+            draw_multi_donut_gauge(bg, gc, radius=78, thickness=21, segments=segs, bg_color=(226, 232, 240, 255), sep_color=card_fill)
+            d_local = ImageDraw.Draw(bg, "RGBA")
+            ptxt = f"{fmt_dec(res['pct'], 1)}%"
+            f_ctr = fonts.get("black", 27)
+            pw_g = d_local.textlength(ptxt, font=f_ctr)
+            d_local.text((gc[0] - pw_g / 2, gc[1] - 24), ptxt, font=f_ctr, fill=ink)
+            c_sub = str(res.get("center_sub") or "")
+            if c_sub:
+                f_csub = fonts.get("medium", 18)
+                csw = d_local.textlength(c_sub, font=f_csub)
+                d_local.text((gc[0] - csw / 2, gc[1] + 8), c_sub, font=f_csub, fill=muted)
+
+            sub_str = str(res.get("sub") or "")
+            f_sub = fonts.get("medium", 18)
+            dw_g = d_local.textlength(sub_str, font=f_sub)
+            d_local.text((gc[0] - dw_g / 2, y5 + 268), sub_str, font=f_sub, fill=muted)
+
+            leg_x = box_x0 + 202
+            leg_right = box_x0 + half_w - 24
+            f_lbl = fonts.get("medium", 18)
+            f_pct = fonts.get("bold", 18)
+            for idx_s, seg in enumerate(segs[:7]):
+                ry = y5 + 64 + idx_s * 34
+                rgb = hex_to_rgb(str(seg.get("color") or "#64748B"))
+                d_local.rounded_rectangle((leg_x, ry + 5, leg_x + 12, ry + 17), radius=3, fill=(*rgb, 255))
+                cnt_s = int(seg.get("count") or 0)
+                pct_s = float(seg.get("pct") or 0.0)
+                pstr = "0%" if cnt_s <= 0 else ("<0,1%" if pct_s < 0.1 else f"{fmt_dec(pct_s, 1)}%")
+                pw_s = d_local.textlength(pstr, font=f_pct)
+                d_local.text((leg_right - pw_s, ry), pstr, font=f_pct, fill=ink)
+                lbl_max_w = max(40, int(leg_right - pw_s - (leg_x + 20) - 8))
+                d_local.text((leg_x + 20, ry), truncate_text(d_local, str(seg.get("label") or ""), f_lbl, lbl_max_w), font=f_lbl, fill=muted)
+        elif res["mode"] == "donut":
+            d_local.text((box_x0 + 32, y5 + 26), truncate_text(d_local, res["title"], fonts.get("bold", 21), half_w - 64), font=fonts.get("bold", 21), fill=(*primary, 255))
             gc = (box_x0 + half_w // 2, y5 + 178)
             draw_donut_gauge(bg, gc, radius=86, thickness=22, pct=res["pct"], fg_color=res["fg"], bg_color=(226, 232, 240, 255))
             d_local = ImageDraw.Draw(bg, "RGBA")
@@ -1747,6 +1885,7 @@ def render_bento_light(
             dw_g = d_local.textlength(res["sub"], font=fonts.get("medium", 21))
             d_local.text((gc[0] - dw_g / 2, y5 + 278), res["sub"], font=fonts.get("medium", 21), fill=muted)
         else:
+            d_local.text((box_x0 + 32, y5 + 26), truncate_text(d_local, res["title"], fonts.get("bold", 21), half_w - 64), font=fonts.get("bold", 21), fill=(*primary, 255))
             bars = (res.get("bars") or [])[:4]
             tot = sum(v for _, v, _ in bars) or 1.0
             for i, (cname, val, chex) in enumerate(bars):
@@ -2204,7 +2343,10 @@ def render_zugverband_tafel(
 
     draw.rectangle((0, 0, W, 218), fill=(0, 24, 56, 255))
     draw.rectangle((0, 218, W, 226), fill=(255, 255, 255, 225))
-    draw.text((50, 30), "Zugverband  /  Team-Recap", font=fonts.scaled("black", 48, H, 1350), fill=(255, 255, 255, 255))
+    pl_zv = str(dataset.get("period_label") or "")
+    zv_title = f"Zugverband  /  {pl_zv}" if pl_zv.startswith("Team Recap ") else "Zugverband  /  Team-Recap"
+    f_zv_hdr = fonts.scaled("black", 42 if pl_zv.startswith("Team Recap ") else 48, H, 1350)
+    draw.text((50, 32), truncate_text(draw, zv_title, f_zv_hdr, 800), font=f_zv_hdr, fill=(255, 255, 255, 255))
     u_line = _format_team_header(users, privacy, max_show=4)
     draw.text((50, 102), truncate_text(draw, u_line, fonts.scaled("bold", 32, H, 1350), 780), font=fonts.scaled("bold", 32, H, 1350), fill=(255, 214, 0, 255))
     draw.text((50, 156), truncate_text(draw, f"Zeitraum: {dataset['date_range_str']}   •   Gesamt: {fmt_int(comb.get('total_distance_km', 0))} km", fonts.scaled("mono", 22, H, 1350), 780), font=fonts.scaled("mono", 22, H, 1350), fill=(186, 212, 245, 255))
