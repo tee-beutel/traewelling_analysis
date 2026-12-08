@@ -724,10 +724,8 @@ def run_debug_task(task_id, username, fix_type):
                 stop_id = row_stop[0]
                 stop_name = row_stop[1]
                 if stop_id is not None:
-                    cursor.execute("DELETE FROM stops WHERE id = ?", (stop_id,))
-                    conn.commit()
                     log(f"[{idx}/{total}] Lade Haltestelle '{stop_name or stop_id}' (ID: {stop_id}) neu...")
-                    ta.get_or_fetch_stop_info(conn, api_token, stop_id, stop_name)
+                    ta.get_or_fetch_stop_info(conn, api_token, stop_id, stop_name, force_refresh=True)
                 update_debug_progress('Haltestellen reparieren', idx, total, f"[{idx}/{total}] {stop_name or stop_id}")
 
             log("✅ Alle unvollständigen Haltestellen wurden nachgeladen.")
@@ -751,7 +749,22 @@ def run_debug_task(task_id, username, fix_type):
                     TASKS[task_id]['status'] = 'stopped'
                     return
                 log(f"[{idx}/{total}] Lade Fahrt {status_id} neu...")
-                ta.reload_single_status(conn, api_token, status_id)
+                ok, _ = ta.reload_single_status(conn, api_token, status_id)
+                cursor.execute("""
+                    SELECT 1 FROM journeys
+                    WHERE statusId = ?
+                      AND (originId NOT IN (SELECT id FROM stops)
+                           OR destinationId NOT IN (SELECT id FROM stops)
+                           OR originId IS NULL
+                           OR destinationId IS NULL)
+                """, (status_id,))
+                still_orphaned = cursor.fetchone() is not None
+                if not ok or still_orphaned:
+                    repaired = ta.repair_orphaned_journey_from_stopovers(conn, status_id)
+                    if repaired:
+                        log(f"   ✅ Fahrt {status_id} über trip_stopovers lokal repariert.")
+                    else:
+                        log(f"   ⚠️ Fahrt {status_id} konnte nicht über trip_stopovers repariert werden.")
                 _evict_cached_encoded_polyline(status_id)
                 update_debug_progress('Fahrten neu laden', idx, total, f"[{idx}/{total}] Fahrt #{status_id}")
 

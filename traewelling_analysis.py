@@ -361,6 +361,24 @@ def traewelling_api_get(url: str, api_token: str, conn: sqlite3.Connection | Non
     return resp, api_token
 
 
+def _extract_stopover_fields(stopover: dict | None) -> tuple[int | None, int | None, str | None]:
+    """Gibt (station_id, stopover_id, stop_name) für eine Träwelling StopoverResource zurück.
+    Unterstützt sowohl das neue Format (mit verschachteltem 'station'-Objekt) als auch
+    Legacy-Payloads und interne Hint-Dicts (ohne 'station'-Objekt)."""
+    if not isinstance(stopover, dict):
+        return None, None, None
+    station = stopover.get('station') if isinstance(stopover.get('station'), dict) else None
+    if station:
+        station_id = station.get('id')
+        stopover_id = stopover.get('stopoverId') or stopover.get('id')
+        stop_name = station.get('name') or stopover.get('name')
+    else:
+        station_id = stopover.get('id')
+        stopover_id = stopover.get('stopoverId')
+        stop_name = stopover.get('name')
+    return station_id, stopover_id, stop_name
+
+
 #Debug-Funktionen
 def reload_single_status(conn: sqlite3.Connection, api_token: str, status_id: int) -> tuple[bool, dict]:
     """Lädt einen einzelnen Status neu, berechnet alle Werte, korrigiert DB
@@ -407,30 +425,31 @@ def reload_single_status(conn: sqlite3.Connection, api_token: str, status_id: in
     conn.commit()
 
     # 5. Haltestellen prüfen/laden (primär aus eingebetteten Station-Objekten)
-    train_data = data.get('checkin', {})
-    origin = train_data.get('origin', {})
-    destination = train_data.get('destination', {})
-    origin_id, destination_id = origin.get('id'), destination.get('id')
+    train_data = data.get('checkin') or {}
+    origin = train_data.get('origin') or {}
+    destination = train_data.get('destination') or {}
+    origin_id, origin_stopover_id, origin_name_hint = _extract_stopover_fields(origin)
+    destination_id, destination_stopover_id, dest_name_hint = _extract_stopover_fields(destination)
 
     embedded_station_objs = []
     for side_obj in (origin, destination):
+        s_id, _, s_name = _extract_stopover_fields(side_obj)
         st_sub = side_obj.get('station')
-        if isinstance(st_sub, dict):
+        if isinstance(st_sub, dict) and s_id is not None:
             st_copy = dict(st_sub)
-            if not st_copy.get('id') and side_obj.get('id'):
-                st_copy['id'] = side_obj.get('id')
-            if not st_copy.get('name') and side_obj.get('name'):
-                st_copy['name'] = side_obj.get('name')
+            st_copy['id'] = s_id
+            if not st_copy.get('name') and s_name:
+                st_copy['name'] = s_name
             embedded_station_objs.append(st_copy)
     if embedded_station_objs:
         upsert_stops_from_station_objects(conn, embedded_station_objs)
 
-    origin_timezone, origin_name, origin_lat, origin_lon = get_or_fetch_stop_info(conn, api_token, origin_id,
-                                                                                  origin.get('name'))
-    destination_timezone, destination_name, destination_lat, destination_lon = get_or_fetch_stop_info(conn, api_token,
-                                                                                                      destination_id,
-                                                                                                      destination.get(
-                                                                                                          'name'))
+    origin_timezone, origin_name, origin_lat, origin_lon = get_or_fetch_stop_info(
+        conn, api_token, origin_id, origin_name_hint
+    )
+    destination_timezone, destination_name, destination_lat, destination_lon = get_or_fetch_stop_info(
+        conn, api_token, destination_id, dest_name_hint
+    )
 
     # 6. Werte berechnen
     train_type_to_readable_dict = {
@@ -572,8 +591,6 @@ def reload_single_status(conn: sqlite3.Connection, api_token: str, status_id: in
     else:
         tags = None
 
-    origin_stopover_id = origin.get('stopoverId')
-    destination_stopover_id = destination.get('stopoverId')
     origin_platform_planned = origin.get('departurePlatformPlanned') or origin.get('arrivalPlatformPlanned')
     origin_platform_real = origin.get('departurePlatformReal') or origin.get('platform') or origin.get('arrivalPlatformReal')
     destination_platform_planned = destination.get('arrivalPlatformPlanned') or destination.get('departurePlatformPlanned')
@@ -1666,8 +1683,8 @@ def fetch_statuses_from_user(api_token, username, already_downloaded: pd.DataFra
                             'lineName': re.sub(r'\s*\(\d+\)', '', (checkin.get('lineName') or '')).strip(),
                             'category': checkin.get('category') or '',
                             'routeColor': checkin.get('routeColor') or '',
-                            'origin': origin.get('name') or '',
-                            'destination': destination.get('name') or '',
+                            'origin': _extract_stopover_fields(origin)[2] or '',
+                            'destination': _extract_stopover_fields(destination)[2] or '',
                             'distance_km': round((checkin.get('distance') or 0) / 1000.0, 1),
                             'departure': dep_final or data.get('createdAt') or '',
                             'arrival': arr_final or '',
@@ -1955,22 +1972,21 @@ def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict,
         for stop_idx, st in enumerate(stop_list):
             if not isinstance(st, dict):
                 continue
-            st_station = st.get('station') if isinstance(st.get('station'), dict) else None
-            station_id = (st_station.get('id') if st_station else None) or st.get('id')
+            station_id, stopover_id, stop_name = _extract_stopover_fields(st)
             if station_id is None:
                 continue
 
+            st_station = st.get('station') if isinstance(st.get('station'), dict) else None
             if st_station:
                 st_copy = dict(st_station)
-                if not st_copy.get('id'):
-                    st_copy['id'] = station_id
-                if not st_copy.get('name') and st.get('name'):
-                    st_copy['name'] = st.get('name')
+                st_copy['id'] = station_id
+                if not st_copy.get('name') and stop_name:
+                    st_copy['name'] = stop_name
                 station_dicts.append(st_copy)
             elif st.get('latitude') is not None and st.get('longitude') is not None:
                 station_dicts.append({
                     'id': station_id,
-                    'name': st.get('name'),
+                    'name': stop_name,
                     'latitude': st.get('latitude'),
                     'longitude': st.get('longitude'),
                 })
@@ -1983,7 +1999,7 @@ def save_trip_stopovers(conn: sqlite3.Connection, stopovers_by_trip_id: dict,
             stopover_rows.append((
                 trip_id,
                 stop_idx,
-                st.get('stopoverId'),
+                stopover_id,
                 station_id,
                 arr_planned,
                 arr_real,
@@ -2065,12 +2081,11 @@ def _normalize_api_stopovers(raw_stops: list[dict]) -> list[dict]:
     for idx, st in enumerate(raw_stops or []):
         if not isinstance(st, dict):
             continue
-        st_sub = st.get('station') if isinstance(st.get('station'), dict) else {}
-        station_id = st_sub.get('id') or st.get('id')
-        stop_name = st_sub.get('name') or st.get('name') or (str(station_id) if station_id is not None else '')
+        station_id, stopover_id, stop_name = _extract_stopover_fields(st)
+        stop_name = stop_name or (str(station_id) if station_id is not None else '')
         norm.append({
             'stopIndex': idx,
-            'stopoverId': st.get('stopoverId'),
+            'stopoverId': stopover_id,
             'stationId': station_id,
             'stopName': stop_name,
             'departurePlanned': st.get('departurePlanned'),
@@ -2107,10 +2122,8 @@ def _resolve_stop_indices_and_inter_stops(stopovers_norm: list[dict], origin: di
     if not stopovers_norm:
         return None, None, None, None
 
-    origin_id = origin.get('id')
-    dest_id = destination.get('id')
-    origin_stopover_id = origin.get('stopoverId')
-    dest_stopover_id = destination.get('stopoverId')
+    origin_id, origin_stopover_id, _ = _extract_stopover_fields(origin)
+    dest_id, dest_stopover_id, _ = _extract_stopover_fields(destination)
     origin_dep_planned = origin.get('departurePlanned')
     origin_arr_planned = origin.get('arrivalPlanned')
     dest_arr_planned = destination.get('arrivalPlanned')
@@ -2514,7 +2527,7 @@ def refresh_recent_trip_stopovers(conn: sqlite3.Connection | None = None, window
 
 
 def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, stop_name: str = None,
-                           on_download=None, rate_limit_callback=None) -> tuple:
+                           on_download=None, rate_limit_callback=None, force_refresh: bool = False) -> tuple:
     if stop_id is None or str(stop_id).strip().lower() in ('', 'none'):
         return 'Europe/Berlin', stop_name or 'Unbekannt', None, None
 
@@ -2529,13 +2542,13 @@ def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, st
         and str(row[3]).strip().lower() not in ('', 'none')
     )
 
-    if row is None or not has_coords:
+    if row is None or not has_coords or force_refresh:
         if not stop_name:
             stop_name = (row[1] if row and row[1] else str(stop_id))
-        timezone = 'Europe/Berlin'
-        latitude, longitude = None, None
+        timezone = (row[0] if row and row[0] else 'Europe/Berlin')
+        latitude = row[2] if row else None
+        longitude = row[3] if row else None
         repeat_bool = True
-        error_404_count = 0
         server_error_count = 0
 
         while repeat_bool:
@@ -2568,7 +2581,7 @@ def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, st
                            city = excluded.city,
                            officialName = excluded.officialName,
                            countryCode = excluded.countryCode''',
-                    (station_json['id'], stop_name, latitude, longitude, timezone, country_name, admin1, admin2, city, official_name, country_code))
+                    (station_json.get('id') or stop_id, stop_name, latitude, longitude, timezone, country_name, admin1, admin2, city, official_name, country_code))
                 conn.commit()
 
                 if on_download:
@@ -2587,9 +2600,11 @@ def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, st
                     server_error_count += 1
                     print(f'[API] Server überlastet ({status}) bei Haltestelle {stop_id}. Versuch {server_error_count}/3')
                     if server_error_count >= 3:
-                        msg = f"[API WARNUNG] Haltestelle '{stop_name}' (ID: {stop_id}) konnte nach 3 Versuchen wegen Serverüberlastung ({status}) nicht geladen werden. Verwende Dummy-Werte."
+                        msg = f"[API WARNUNG] Haltestelle '{stop_name}' (ID: {stop_id}) konnte nach 3 Versuchen wegen Serverüberlastung ({status}) nicht geladen werden. Verwende Fallback-Werte."
                         print(f"\n{msg}")
                         log_error_to_db(error=e, error_type=f"HTTP_{status}", error_message=msg, context=f"get_or_fetch_stop_info (ID: {stop_id})", conn=conn)
+                        if row is not None:
+                            return (row[0] or 'Europe/Berlin', row[1] or stop_name, row[2], row[3])
                         return 'Europe/Berlin', stop_name, None, None
                     print('Warte 30 Sekunden...')
                     if rate_limit_callback:
@@ -2597,14 +2612,12 @@ def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, st
                     else:
                         sleep(30)
                 elif status == 404:
-                    error_404_count += 1
-                    print(f"\n[API FEHLER] Haltestelle '{stop_name}' (ID: {stop_id}) nicht gefunden (404). Versuch {error_404_count}/3")
-                    if error_404_count >= 3:
-                        msg = f"[API WARNUNG] Haltestelle '{stop_name}' (ID: {stop_id}) konnte nach 3 Versuchen nicht gefunden werden (404). Verwende Dummy-Werte."
-                        print(f"\n{msg}")
-                        log_error_to_db(error=e, error_type=f"HTTP_{status}", error_message=msg, context=f"get_or_fetch_stop_info (ID: {stop_id})", conn=conn)
-                        return 'Europe/Berlin', stop_name, None, None
-                    sleep(5)
+                    msg = f"[API WARNUNG] Haltestelle '{stop_name}' (ID: {stop_id}) nicht gefunden (404). Verwende Fallback-Werte."
+                    print(f"\n{msg}")
+                    log_error_to_db(error=e, error_type=f"HTTP_{status}", error_message=msg, context=f"get_or_fetch_stop_info (ID: {stop_id})", conn=conn)
+                    if row is not None:
+                        return (row[0] or 'Europe/Berlin', row[1] or stop_name, row[2], row[3])
+                    return 'Europe/Berlin', stop_name, None, None
                 else:
                     print(f"\n[API FEHLER] Unerwarteter HTTP-Fehler {status} bei '{stop_name}' (ID: {stop_id}).")
                     log_error_to_db(error=e, error_type=f"HTTP_{status}", context=f"get_or_fetch_stop_info (ID: {stop_id})", conn=conn)
@@ -2627,6 +2640,233 @@ def get_or_fetch_stop_info(conn: sqlite3.Connection, api_token, stop_id: int, st
         return timezone, stop_name, latitude, longitude
     else:
         return row
+
+
+def repair_orphaned_journey_from_stopovers(conn: sqlite3.Connection, status_id: int) -> bool:
+    """Repariert eine verwaiste Fahrt (z. B. wenn originId/destinationId fälschlich Stopover-IDs sind)
+    anhand der zugehörigen Einträge in trip_stopovers und aktualisiert journeys."""
+    cursor = conn.cursor()
+    cursor.execute(
+        """SELECT tripId, originId, destinationId,
+                  originStopoverId, destinationStopoverId,
+                  originStopIndex, destinationStopIndex,
+                  departurePlanned, arrivalPlanned
+           FROM journeys
+           WHERE statusId = ?""",
+        (status_id,)
+    )
+    j_row = cursor.fetchone()
+    if not j_row:
+        return False
+
+    (trip_id, old_origin_id, old_dest_id,
+     old_orig_so_id, old_dest_so_id,
+     old_orig_idx, old_dest_idx,
+     dep_planned, arr_planned) = j_row
+
+    if trip_id is None:
+        return False
+
+    try:
+        trip_id_int = int(trip_id)
+    except (ValueError, TypeError):
+        return False
+
+    cursor.execute(
+        """SELECT ts.stopIndex, ts.stopoverId, ts.stationId,
+                  COALESCE(s.stopName, CAST(ts.stationId AS TEXT)) AS stopName,
+                  ts.departurePlanned, ts.arrivalPlanned,
+                  s.id, s.latitude, s.longitude
+           FROM trip_stopovers ts
+           LEFT JOIN stops s ON ts.stationId = s.id
+           WHERE ts.tripId = ?
+           ORDER BY ts.stopIndex ASC""",
+        (trip_id_int,)
+    )
+    so_rows = cursor.fetchall()
+    if not so_rows:
+        return False
+
+    stopovers = []
+    for pos, r in enumerate(so_rows):
+        stopovers.append({
+            'pos': pos,
+            'stopIndex': r[0],
+            'stopoverId': r[1],
+            'stationId': r[2],
+            'stopName': r[3],
+            'departurePlanned': r[4],
+            'arrivalPlanned': r[5],
+            'stop_exists': r[6] is not None,
+            'lat': r[7],
+            'lon': r[8],
+        })
+
+    def _get_valid_stop(stop_id_val):
+        if stop_id_val is None:
+            return None
+        cursor.execute("SELECT id, latitude, longitude FROM stops WHERE id = ?", (stop_id_val,))
+        return cursor.fetchone()
+
+    old_orig_stop = _get_valid_stop(old_origin_id)
+    old_dest_stop = _get_valid_stop(old_dest_id)
+
+    # 1. Start-Stopover zuordnen
+    origin_so = None
+    if old_orig_so_id is not None:
+        for s in stopovers:
+            if s['stopoverId'] == old_orig_so_id:
+                origin_so = s
+                break
+    if origin_so is None and old_orig_stop is None and old_origin_id is not None:
+        for s in stopovers:
+            if s['stopoverId'] == old_origin_id:
+                origin_so = s
+                break
+    if origin_so is None:
+        dep_dt = _parse_api_utc_dt(dep_planned)
+        if dep_dt is not None:
+            candidates = [
+                s for s in stopovers
+                if _parse_api_utc_dt(s['departurePlanned']) == dep_dt
+            ]
+            if old_orig_stop is not None:
+                exact_station = [s for s in candidates if s['stationId'] == old_origin_id]
+                if exact_station:
+                    candidates = exact_station
+            if candidates:
+                origin_so = candidates[0]
+    if origin_so is None and old_orig_stop is not None:
+        for s in stopovers:
+            if s['stationId'] == old_origin_id:
+                origin_so = s
+                break
+
+    origin_stop_index_ref = origin_so['stopIndex'] if origin_so is not None else old_orig_idx
+
+    def _after_origin(s):
+        return origin_stop_index_ref is None or s['stopIndex'] > origin_stop_index_ref
+
+    # 2. Ziel-Stopover zuordnen
+    dest_so = None
+    if old_dest_so_id is not None:
+        for s in stopovers:
+            if s['stopoverId'] == old_dest_so_id and _after_origin(s):
+                dest_so = s
+                break
+        if dest_so is None:
+            for s in stopovers:
+                if s['stopoverId'] == old_dest_so_id:
+                    dest_so = s
+                    break
+    if dest_so is None and old_dest_stop is None and old_dest_id is not None:
+        for s in stopovers:
+            if s['stopoverId'] == old_dest_id and _after_origin(s):
+                dest_so = s
+                break
+        if dest_so is None:
+            for s in stopovers:
+                if s['stopoverId'] == old_dest_id:
+                    dest_so = s
+                    break
+    if dest_so is None:
+        arr_dt = _parse_api_utc_dt(arr_planned)
+        if arr_dt is not None:
+            candidates = [
+                s for s in stopovers
+                if _after_origin(s) and _parse_api_utc_dt(s['arrivalPlanned']) == arr_dt
+            ]
+            if old_dest_stop is not None:
+                exact_station = [s for s in candidates if s['stationId'] == old_dest_id]
+                if exact_station:
+                    candidates = exact_station
+            if candidates:
+                dest_so = candidates[0]
+    if dest_so is None and old_dest_stop is not None:
+        for s in stopovers:
+            if s['stationId'] == old_dest_id and _after_origin(s):
+                dest_so = s
+                break
+
+    # 3. Gültige stationIds ermitteln (bestehende gültige beibehalten, sonst aus stopovers)
+    if old_orig_stop is not None:
+        new_origin_id = old_origin_id
+        orig_lat, orig_lon = old_orig_stop[1], old_orig_stop[2]
+    elif origin_so is not None and origin_so['stop_exists']:
+        new_origin_id = origin_so['stationId']
+        orig_lat, orig_lon = origin_so['lat'], origin_so['lon']
+    else:
+        return False
+
+    if old_dest_stop is not None:
+        new_dest_id = old_dest_id
+        dest_lat, dest_lon = old_dest_stop[1], old_dest_stop[2]
+    elif dest_so is not None and dest_so['stop_exists']:
+        new_dest_id = dest_so['stationId']
+        dest_lat, dest_lon = dest_so['lat'], dest_so['lon']
+    else:
+        return False
+
+    # 4. Stopover-IDs sichern, falls noch NULL
+    if old_orig_so_id is not None:
+        new_orig_so_id = old_orig_so_id
+    elif origin_so is not None and origin_so['stopoverId'] is not None:
+        new_orig_so_id = origin_so['stopoverId']
+    elif old_orig_stop is None and old_origin_id is not None:
+        new_orig_so_id = old_origin_id
+    else:
+        new_orig_so_id = None
+
+    if old_dest_so_id is not None:
+        new_dest_so_id = old_dest_so_id
+    elif dest_so is not None and dest_so['stopoverId'] is not None:
+        new_dest_so_id = dest_so['stopoverId']
+    elif old_dest_stop is None and old_dest_id is not None:
+        new_dest_so_id = old_dest_id
+    else:
+        new_dest_so_id = None
+
+    # 5. Stop-Indizes, Zwischenhalte und Luftlinie berechnen
+    new_orig_idx = origin_so['stopIndex'] if origin_so is not None else old_orig_idx
+    new_dest_idx = dest_so['stopIndex'] if dest_so is not None else old_dest_idx
+
+    inter_stops = None
+    inter_stops_number = None
+    pos_by_idx = {s['stopIndex']: s['pos'] for s in stopovers}
+    if new_orig_idx in pos_by_idx and new_dest_idx in pos_by_idx:
+        p0, p1 = pos_by_idx[new_orig_idx], pos_by_idx[new_dest_idx]
+        if p1 > p0:
+            inter_stops_number = p1 - p0 - 1
+            inter_stops = json.dumps(
+                [s['stopName'] for s in stopovers[p0 + 1:p1]],
+                ensure_ascii=False
+            )
+
+    dist_straight_line = calculate_haversine(orig_lat, orig_lon, dest_lat, dest_lon)
+
+    cursor.execute(
+        """UPDATE journeys
+           SET originId = ?,
+               destinationId = ?,
+               originStopoverId = COALESCE(originStopoverId, ?),
+               destinationStopoverId = COALESCE(destinationStopoverId, ?),
+               originStopIndex = ?,
+               destinationStopIndex = ?,
+               interStops = ?,
+               interStopsNumber = ?,
+               distanceStraightLine = ?
+           WHERE statusId = ?""",
+        (
+            new_origin_id, new_dest_id,
+            new_orig_so_id, new_dest_so_id,
+            new_orig_idx, new_dest_idx,
+            inter_stops, inter_stops_number,
+            dist_straight_line,
+            status_id,
+        )
+    )
+    conn.commit()
+    return True
 
 
 def get_inter_stops_for_journeys(api_token, statuses_dicts: list, log_callback=None,
@@ -2762,19 +3002,19 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
     missing_stops_dict = {}
     embedded_stations = {}
     for d in sorted_user_data:
-        t = d.get('checkin', {})
+        t = d.get('checkin') or {}
         for side in ('origin', 'destination'):
             side_obj = t.get(side) or {}
-            s_id = side_obj.get('id')
+            s_id, _, s_name = _extract_stopover_fields(side_obj)
             if s_id:
                 all_stop_ids.add(s_id)
-                missing_stops_dict[s_id] = side_obj.get('name')
+                missing_stops_dict[s_id] = s_name
                 st_sub = side_obj.get('station')
                 if isinstance(st_sub, dict) and st_sub.get('latitude') is not None and st_sub.get('longitude') is not None:
                     st_copy = dict(st_sub)
-                    st_copy.setdefault('id', s_id)
-                    if not st_copy.get('name') and side_obj.get('name'):
-                        st_copy['name'] = side_obj.get('name')
+                    st_copy['id'] = s_id
+                    if not st_copy.get('name') and s_name:
+                        st_copy['name'] = s_name
                     embedded_stations[s_id] = st_copy
 
     missing_stop_ids = []
@@ -2865,16 +3105,16 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
         journey_points = train_data.get('points', 0)
         journey_number = train_data.get('journeyNumber')
 
-        origin, destination = train_data.get('origin', {}), train_data.get('destination', {})
-        origin_id, destination_id = origin.get('id'), destination.get('id')
+        origin, destination = train_data.get('origin') or {}, train_data.get('destination') or {}
+        origin_id, origin_stopover_id, origin_name_hint = _extract_stopover_fields(origin)
+        destination_id, destination_stopover_id, dest_name_hint = _extract_stopover_fields(destination)
 
-        origin_timezone, origin_name, origin_lat, origin_lon = get_or_fetch_stop_info(conn, api_token, origin_id,
-                                                                                      origin.get('name'))
-        destination_timezone, destination_name, destination_lat, destination_lon = get_or_fetch_stop_info(conn,
-                                                                                                          api_token,
-                                                                                                          destination_id,
-                                                                                                          destination.get(
-                                                                                                              'name'))
+        origin_timezone, origin_name, origin_lat, origin_lon = get_or_fetch_stop_info(
+            conn, api_token, origin_id, origin_name_hint
+        )
+        destination_timezone, destination_name, destination_lat, destination_lon = get_or_fetch_stop_info(
+            conn, api_token, destination_id, dest_name_hint
+        )
 
         dist_straight_line = calculate_haversine(origin_lat, origin_lon, destination_lat, destination_lon)
         curr_sort_key = _item_dep_sort_key(data)
@@ -2965,8 +3205,6 @@ def calculate_and_insert(api_token, conn, user_data: list, all_inter_stations: d
         else:
             tags = None
 
-        origin_stopover_id = origin.get('stopoverId')
-        destination_stopover_id = destination.get('stopoverId')
         origin_platform_planned = origin.get('departurePlatformPlanned') or origin.get('arrivalPlatformPlanned')
         origin_platform_real = origin.get('departurePlatformReal') or origin.get('platform') or origin.get('arrivalPlatformReal')
         destination_platform_planned = destination.get('arrivalPlatformPlanned') or destination.get('departurePlatformPlanned')
@@ -3164,38 +3402,41 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
         missing_stops_dict = {}
         embedded_stations = {}
         for d in user_statuses:
-            t = d.get('checkin', {})
+            t = d.get('checkin') or {}
             for side in ('origin', 'destination'):
                 side_obj = t.get(side) or {}
-                s_id = side_obj.get('id')
+                s_id, _, s_name = _extract_stopover_fields(side_obj)
                 if s_id:
                     all_stop_ids.add(s_id)
-                    missing_stops_dict[s_id] = side_obj.get('name')
+                    missing_stops_dict[s_id] = s_name
                     st_sub = side_obj.get('station')
                     if isinstance(st_sub, dict) and st_sub.get('latitude') is not None and st_sub.get('longitude') is not None:
                         st_copy = dict(st_sub)
-                        st_copy.setdefault('id', s_id)
-                        if not st_copy.get('name') and side_obj.get('name'):
-                            st_copy['name'] = side_obj.get('name')
+                        st_copy['id'] = s_id
+                        if not st_copy.get('name') and s_name:
+                            st_copy['name'] = s_name
                         embedded_stations[s_id] = st_copy
 
         missing_stop_ids = []
         if all_stop_ids:
-            placeholders = ','.join(['?'] * len(all_stop_ids))
-            cursor.execute(
-                f"""SELECT id FROM stops
-                    WHERE id IN ({placeholders})
-                      AND latitude IS NOT NULL AND longitude IS NOT NULL
-                      AND TRIM(CAST(latitude AS TEXT)) NOT IN ('', 'None', 'none')
-                      AND TRIM(CAST(longitude AS TEXT)) NOT IN ('', 'None', 'none')""",
-                list(all_stop_ids)
-            )
-            existing_ids = {r[0] for r in cursor.fetchall()}
+            all_stop_ids_list = list(all_stop_ids)
+            existing_ids = set()
+            for i in range(0, len(all_stop_ids_list), 900):
+                chunk = all_stop_ids_list[i:i + 900]
+                placeholders = ','.join(['?'] * len(chunk))
+                cursor.execute(
+                    f"""SELECT id FROM stops
+                        WHERE id IN ({placeholders})
+                          AND latitude IS NOT NULL AND longitude IS NOT NULL
+                          AND TRIM(CAST(latitude AS TEXT)) NOT IN ('', 'None', 'none')
+                          AND TRIM(CAST(longitude AS TEXT)) NOT IN ('', 'None', 'none')""",
+                    chunk
+                )
+                existing_ids.update(r[0] for r in cursor.fetchall())
             missing_stop_ids = list(all_stop_ids - existing_ids)
 
         embedded_to_upsert = [embedded_stations[s_id] for s_id in missing_stop_ids if s_id in embedded_stations]
         api_missing_stop_ids = [s_id for s_id in missing_stop_ids if s_id not in embedded_stations]
-        total_missing_stops = len(api_missing_stop_ids)
 
         cursor.execute("SELECT tripId FROM synced_trips")
         known_trip_ids = {r[0] for r in cursor.fetchall()}
@@ -3250,48 +3491,13 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
             return max(0, int(round(work_eta)))
 
         # ==========================================
-        # VORBEREITUNG (still): Haltestellen lokal anreichern + seltener API-Fallback
+        # VORBEREITUNG (still): Haltestellen lokal aus Payload anreichern
         # ==========================================
         if embedded_to_upsert:
             upserted_local = upsert_stops_from_station_objects(conn, embedded_to_upsert)
             local_msg = f"   📍 {upserted_local} Haltestellen lokal aus API-Koordinaten angereichert (0 API-Requests)."
             print(local_msg)
             safe_log(log_callback, local_msg)
-
-        if total_missing_stops > 0:
-            init_s_msg = f"   🚏 Haltestellen-Fallback: Lade {total_missing_stops} Haltestellen ohne Payload-Koordinaten per API... (Limit: {get_remaining()})"
-            print(init_s_msg)
-            safe_log(log_callback, init_s_msg)
-
-            t0_stop_fb = time()
-            sleep_deduction_stop_fb = 0.0
-            stops_downloaded = 0
-
-            def on_stop_rate_limit(secs=30):
-                nonlocal sleep_deduction_stop_fb
-                t_sl_start = time()
-                for sl_left in range(secs, 0, -1):
-                    report_progress(2, 'Zwischenhalte laden', 0, total_inter_trips,
-                                    f"Rate-Limit (HTTP 429) – Pausiere {sl_left} Sekunden...",
-                                    rate_limit_waiting=True, rate_limit_sleep_remaining=sl_left,
-                                    eta_seconds=compute_eta(2, 0, 0, waiting_sleep_sec=sl_left),
-                                    eta_based_on_history=(telemetry_samples > 0),
-                                    eta_sample_count=telemetry_samples)
-                    sleep(1)
-                sleep_deduction_stop_fb += (time() - t_sl_start)
-
-            for idx, s_id in enumerate(api_missing_stop_ids):
-                s_name_guess = missing_stops_dict.get(s_id)
-                tz, fetched_name, lat, lon = get_or_fetch_stop_info(conn, api_token, s_id, s_name_guess,
-                                                                    rate_limit_callback=on_stop_rate_limit)
-                stops_downloaded += 1
-                rem = max(0, total_missing_stops - stops_downloaded)
-                s_msg = f"   🚏 Lade Haltestelle (Fallback): {fetched_name} | Noch {rem} von {total_missing_stops} übrig (Limit: {get_remaining()})"
-                print(s_msg)
-                safe_log(log_callback, s_msg, replace=(stops_downloaded > 1))
-
-            active_sec_stop_fb = (time() - t0_stop_fb) - sleep_deduction_stop_fb
-            update_download_telemetry(conn, 'sec_per_stop', active_sec_stop_fb, total_missing_stops)
 
         # ==========================================
         # SCHRITT 2: Zwischenhalte laden
@@ -3340,6 +3546,61 @@ def fetch_data_to_db(username: str, reload_all: bool = False, conn: sqlite3.Conn
             save_trip_stopovers(conn, inter_stations, requested_trip_ids=requested_trip_ids)
             active_sec_step2 = (time() - t0_step2) - sleep_deduction_step2
             update_download_telemetry(conn, 'sec_per_inter_batch', active_sec_step2, total_inter_batches)
+
+        # ==========================================
+        # NACHBEREITUNG (still): Seltener API-Fallback für verbliebene fehlende Haltestellen
+        # ==========================================
+        if api_missing_stop_ids:
+            existing_after_step2 = set()
+            for i in range(0, len(api_missing_stop_ids), 900):
+                chunk = api_missing_stop_ids[i:i + 900]
+                placeholders = ','.join(['?'] * len(chunk))
+                cursor.execute(
+                    f"""SELECT id FROM stops
+                        WHERE id IN ({placeholders})
+                          AND latitude IS NOT NULL AND longitude IS NOT NULL
+                          AND TRIM(CAST(latitude AS TEXT)) NOT IN ('', 'None', 'none')
+                          AND TRIM(CAST(longitude AS TEXT)) NOT IN ('', 'None', 'none')""",
+                    chunk
+                )
+                existing_after_step2.update(r[0] for r in cursor.fetchall())
+            api_missing_stop_ids = [s_id for s_id in api_missing_stop_ids if s_id not in existing_after_step2]
+
+        total_missing_stops = len(api_missing_stop_ids)
+        if total_missing_stops > 0:
+            init_s_msg = f"   🚏 Haltestellen-Fallback: Lade {total_missing_stops} Haltestellen ohne Payload-Koordinaten per API... (Limit: {get_remaining()})"
+            print(init_s_msg)
+            safe_log(log_callback, init_s_msg)
+
+            t0_stop_fb = time()
+            sleep_deduction_stop_fb = 0.0
+            stops_downloaded = 0
+
+            def on_stop_rate_limit(secs=30):
+                nonlocal sleep_deduction_stop_fb
+                t_sl_start = time()
+                for sl_left in range(secs, 0, -1):
+                    report_progress(2, 'Zwischenhalte laden', total_inter_trips, total_inter_trips,
+                                    f"Rate-Limit (HTTP 429) – Pausiere {sl_left} Sekunden...",
+                                    rate_limit_waiting=True, rate_limit_sleep_remaining=sl_left,
+                                    eta_seconds=compute_eta(2, total_inter_batches, 0, waiting_sleep_sec=sl_left),
+                                    eta_based_on_history=(telemetry_samples > 0),
+                                    eta_sample_count=telemetry_samples)
+                    sleep(1)
+                sleep_deduction_stop_fb += (time() - t_sl_start)
+
+            for idx, s_id in enumerate(api_missing_stop_ids):
+                s_name_guess = missing_stops_dict.get(s_id)
+                tz, fetched_name, lat, lon = get_or_fetch_stop_info(conn, api_token, s_id, s_name_guess,
+                                                                    rate_limit_callback=on_stop_rate_limit)
+                stops_downloaded += 1
+                rem = max(0, total_missing_stops - stops_downloaded)
+                s_msg = f"   🚏 Lade Haltestelle (Fallback): {fetched_name} | Noch {rem} von {total_missing_stops} übrig (Limit: {get_remaining()})"
+                print(s_msg)
+                safe_log(log_callback, s_msg, replace=(stops_downloaded > 1))
+
+            active_sec_stop_fb = (time() - t0_stop_fb) - sleep_deduction_stop_fb
+            update_download_telemetry(conn, 'sec_per_stop', active_sec_stop_fb, total_missing_stops)
 
         # ==========================================
         # SCHRITT 3: Fahrten berechnen
